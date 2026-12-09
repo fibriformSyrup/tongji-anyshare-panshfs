@@ -117,7 +117,8 @@ class ShareDialog:
     def _build(self) -> None:
         root = self.root
         root.title("PanshFS 分享")
-        root.minsize(700, 580)
+        root.geometry("760x820")
+        root.minsize(720, 780)
         try:
             root.iconbitmap(str(ROOT / "panshfs.ico"))
         except Exception:
@@ -194,7 +195,7 @@ class ShareDialog:
 
         self.search_tree = ttk.Treeview(
             self.real_frame, columns=("name", "type", "extra"),
-            show="headings", height=6, selectmode="extended")
+            show="headings", height=5, selectmode="extended")
         for column, title, width in (("name", "名称", 240), ("type", "类型", 80), ("extra", "账号/部门", 220)):
             self.search_tree.heading(column, text=title)
             self.search_tree.column(column, width=width, anchor="w")
@@ -213,7 +214,7 @@ class ShareDialog:
 
         self.recip_tree = ttk.Treeview(
             self.real_frame, columns=("name", "type", "extra"),
-            show="headings", height=5, selectmode="extended")
+            show="headings", height=4, selectmode="extended")
         for column, title, width in (("name", "名称", 240), ("type", "类型", 80), ("extra", "账号/部门", 220)):
             self.recip_tree.heading(column, text=title)
             self.recip_tree.column(column, width=width, anchor="w")
