@@ -100,6 +100,7 @@ class PanshFS(BaseFileSystemOperations):
         self.api = PanshAPI(logger=logging.info)
         self._home = self.api.home
         self._lock = threading.RLock()
+        self._download_locks: dict[str, threading.Lock] = {}
         self._path_cache: dict[str, tuple[float, Ctx | None]] = {}
         self._list_cache: dict[str, tuple[float, list[Ctx]]] = {}
 
@@ -199,6 +200,8 @@ class PanshFS(BaseFileSystemOperations):
         if final.exists() and final.stat().st_size == ctx.size:
             return final
         with self._lock:
+            lock = self._download_locks.setdefault(ctx.docid, threading.Lock())
+        with lock:
             if final.exists() and final.stat().st_size == ctx.size:
                 return final
             url = self.api.download_url(ctx.docid)
