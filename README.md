@@ -27,6 +27,15 @@ python panshfs.py
 
 Mounts `P:` (override with `PANSHFS_MOUNT`), read/write.
 
+## Tray
+
+```bash
+pythonw panshfs_tray.py
+```
+
+Menu: mount/unmount `P:`, open the drive, open the web UI, copy a share link, clear cache.
+Autostart: add a shortcut to `pythonw.exe panshfs_tray.py` in `shell:startup`.
+
 ## Behavior
 
 - **Read**: downloads on first access into `%LOCALAPPDATA%\panshfs\cache`.

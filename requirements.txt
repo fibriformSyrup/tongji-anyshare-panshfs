@@ -1,2 +1,4 @@
 httpx>=0.27
 winfspy==0.8.4
+pystray>=0.19
+pillow>=10
