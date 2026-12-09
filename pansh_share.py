@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Create/delete Tongji AnyShare anonymous share links.
+"""AnyShare share-link API layer + CLI.
 
-Accepts a cloud path, a P:\\ path, or a bare name.
+Supports anonymous links ("共享给任意用户") and realname grants
+("共享给指定用户") via the Tongji AnyShare web API.
 """
 import argparse
 import datetime as dt
@@ -9,26 +10,92 @@ import json
 import os
 import sys
 import time
+from dataclasses import dataclass, field
+from typing import Sequence
+from urllib.parse import quote
 
 import httpx
 
-from pansh_api import PanshAPI
+from pansh_api import BASE, PanshAPI
 
-BASE = "https://yunpan.tongji.edu.cn"
-PROFILE = os.environ.get("PANSH_PROFILE", "tongji")
-AUTH = os.path.expandvars(rf"%LOCALAPPDATA%\pansh\pansh\profiles\{PROFILE}\auth.json")
+MOUNT = os.environ.get("PANSHFS_MOUNT", "P:")
+PERMANENT_EXPIRES = "1970-01-01T00:00:00Z"
+PERM_BITS = {
+    "display": 1,
+    "preview": 2,
+    "download": 4,
+    "create": 8,
+    "modify": 16,
+    "delete": 32,
+    "cache": 64,
+}
 
 
-def _token() -> str:
-    with open(AUTH, encoding="utf-8") as fh:
-        return json.load(fh)["cached_token"]["token"]
+class ShareError(RuntimeError):
+    def __init__(self, message, *, code=None, status=None):
+        super().__init__(message)
+        self.code = code
+        self.status = status
 
 
-def _api_and_remote(path: str) -> tuple[PanshAPI, str]:
-    api = PanshAPI()
+@dataclass(frozen=True)
+class Target:
+    docid: str
+    name: str
+    is_dir: bool
+    remote: str
+
+
+@dataclass
+class ShareLink:
+    kind: str
+    link_id: str | None
+    url: str | None
+    expires_at: str | None = None
+    active: bool = False
+    pending_approval: bool = False
+    message: str = ""
+    target: Target | None = None
+    raw: dict = field(default_factory=dict)
+
+
+@dataclass
+class Recipient:
+    accessorid: str
+    accessortype: str
+    name: str = ""
+    account: str = ""
+    deppath: str = ""
+
+
+@dataclass(frozen=True)
+class SharePolicy:
+    default_days: int | None = 7
+    max_days: int | None = None
+    allow_mask: int = 0
+    default_mask: int = 0
+    must_set_password: bool = False
+    default_times: int = -1
+    max_times: int = -1
+
+
+@dataclass(frozen=True)
+class ShareCapabilities:
+    out_link: bool = True
+    inner_link: bool = True
+
+
+def link_url(link_id: str) -> str:
+    return f"{BASE}/link/{link_id}"
+
+
+def _api_and_remote(path: str, api: PanshAPI | None = None) -> tuple[PanshAPI, str]:
+    api = api or PanshAPI()
     home = api.home
-    raw = path.strip().strip('"')
+    raw = (path or "").strip().strip('"')
     if len(raw) >= 2 and raw[1] == ":":
+        if raw[0].upper() != MOUNT[0].upper():
+            raise ShareError(f"仅支持 {MOUNT} 盘路径或云端路径")
         rest = raw[2:].replace("\\", "/").strip("/")
         remote = home if not rest else f"{home}/{rest}"
     else:
@@ -40,69 +107,456 @@ def _api_and_remote(path: str) -> tuple[PanshAPI, str]:
     return api, remote
 
 
-def create(path: str, days: int = 7, password: str = "") -> str:
-    api, remote = _api_and_remote(path)
-    info = api.resolve(remote)
-    docid = info["docid"]
+def resolve_target(path: str, *, api: PanshAPI | None = None) -> Target:
+    api, remote = _api_and_remote(path, api)
+    try:
+        info = api.resolve(remote)
+    except FileNotFoundError as exc:
+        raise ShareError("路径不存在或无权限") from exc
+    size = info.get("size", 0)
+    is_dir = size == -1 or info.get("type") in ("folder", "dir")
     name = info.get("name") or remote.rsplit("/", 1)[-1]
-    is_dir = info.get("size", 0) == -1
-    expires = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    payload = {
-        "item": {
-            "id": docid,
-            "type": "folder" if is_dir else "file",
-            "allow": ["download", "preview", "display"],
-        },
-        "title": name,
-        "expires_at": expires,
-        "password": password,
-        "limited_times": -1,
+    return Target(info["docid"], name, is_dir, remote)
+
+
+def expires_at(*, days: int | None = 7, permanent: bool = False,
+               when: dt.datetime | None = None) -> str:
+    if permanent or days is None:
+        return PERMANENT_EXPIRES
+    moment = when or (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=days))
+    if moment.tzinfo is None:
+        moment = moment.astimezone()
+    return moment.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def expires_at_us(*, days: int | None = 7, permanent: bool = False,
+                  when: dt.datetime | None = None) -> int:
+    """AnyShare permission endtime is microseconds since epoch; -1 = never."""
+    if permanent or days is None:
+        return -1
+    moment = when or (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=days))
+    if moment.tzinfo is None:
+        moment = moment.astimezone()
+    return int(moment.timestamp() * 1_000_000)
+
+
+def anonymous_allow(*, preview=True, download=True, upload=False) -> list[str]:
+    names = []
+    if upload:
+        names += ["create", "modify"]
+    if download:
+        names.append("download")
+    if preview:
+        names.append("preview")
+    if names:
+        names.append("display")
+    return names
+
+
+def realname_allow(*, preview=True, download=True, upload=False,
+                   modify=False, delete=False) -> list[str]:
+    names = ["display"]
+    if preview:
+        names.append("preview")
+    if download:
+        names.append("download")
+    if upload:
+        names += ["create", "modify"]
+    if modify:
+        names.append("modify")
+    if delete:
+        names.append("delete")
+    return list(dict.fromkeys(names))
+
+
+def _mask(value) -> int:
+    if isinstance(value, int):
+        return value
+    if isinstance(value, (list, tuple, set)):
+        return sum(PERM_BITS.get(str(item), 0) for item in value)
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return sum(PERM_BITS.get(part.strip(), 0) for part in value.split(",") if part.strip())
+    return 0
+
+
+def normalize_policy(raw: dict | None, *, kind: str) -> SharePolicy:
+    raw = raw or {}
+    validity = raw.get("validity_period") or {}
+    perm = raw.get("perm") or {}
+    default = validity.get("default")
+    maximum = validity.get("maximum")
+    default_days = 7 if default is None else (None if int(default) == 0 else int(default))
+    max_days = None if maximum in (-1, None) else int(maximum)
+    times = raw.get("access_times") or {}
+    return SharePolicy(
+        default_days=default_days,
+        max_days=max_days,
+        allow_mask=_mask(perm.get("allow")),
+        default_mask=_mask(perm.get("default")),
+        must_set_password=bool(raw.get("must_set_password", False)),
+        default_times=int(times.get("default", -1)),
+        max_times=int(times.get("maximum", -1)),
+    )
+
+
+def get_anonymous_config(api: PanshAPI) -> dict:
+    try:
+        resp = api.request("GET", "/api/doc-share/v1/sharing-configuration-scope/anyone", timeout=20)
+        if resp.status_code == 200:
+            return resp.json() or {}
+    except Exception:
+        pass
+    return {
+        "validity_period": {"default": 7, "maximum": -1},
+        "perm": {"allow": ["display", "preview", "download"],
+                 "default": ["display", "preview", "download"]},
+        "access_times": {"default": -1, "maximum": -1},
+        "must_set_password": False,
     }
-    resp = httpx.post(
-        f"{BASE}/api/shared-link/v1/document/anonymous",
-        json=payload,
-        headers={"Authorization": f"Bearer {api.token}"},
-        timeout=30,
-    )
-    resp.raise_for_status()
-    link_id = resp.json()["id"]
-    for attempt in range(5):
-        check = httpx.get(f"{BASE}/api/shared-link/v1/links/{link_id}", timeout=20)
-        if check.status_code == 200:
-            break
-        if attempt == 4:
-            raise RuntimeError("分享链接未生效（可能触发学校限流/审批），请稍后重试")
-        time.sleep(2)
-    print(f"{BASE}/link/{link_id}")
-    return link_id
 
 
-def delete(link_id: str) -> None:
-    resp = httpx.delete(
-        f"{BASE}/api/shared-link/v1/document/anonymous/{link_id}",
-        headers={"Authorization": f"Bearer {_token()}"},
+def get_realname_config(api: PanshAPI) -> dict:
+    try:
+        resp = api.request("GET", "/api/doc-share/v1/sharing-configuration-scope/user", timeout=20)
+        if resp.status_code == 200:
+            return resp.json() or {}
+    except Exception:
+        pass
+    return {
+        "validity_period": {"default": 7, "maximum": -1},
+        "perm": {"allow": 63, "default": 7},
+    }
+
+
+def get_share_capabilities(api: PanshAPI) -> ShareCapabilities:
+    try:
+        resp = api.request("POST", "/api/eacp/v1/perm1/getsharedocconfig", json={}, timeout=20)
+        if resp.status_code == 200:
+            data = resp.json() or {}
+            return ShareCapabilities(
+                out_link=bool(data.get("enable_user_doc_out_link_share", True)),
+                inner_link=bool(data.get("enable_user_doc_inner_link_share", True)),
+            )
+    except Exception:
+        pass
+    return ShareCapabilities()
+
+
+def current_user(api: PanshAPI) -> dict:
+    try:
+        resp = api.request("POST", "/api/eacp/v1/user/get", json={}, timeout=20)
+        if resp.status_code == 200:
+            return resp.json() or {}
+    except Exception:
+        pass
+    return {}
+
+
+def list_links(api: PanshAPI, target: Target, kind: str = "anonymous") -> list[dict]:
+    item_type = "folder" if target.is_dir else "file"
+    item_id = quote(target.docid, safe="")
+    resp = api.request(
+        "GET",
+        f"/api/shared-link/v1/document/{item_type}/{item_id}",
+        params={"type": kind},
         timeout=30,
     )
-    print(resp.status_code, resp.text[:200])
+    if resp.status_code != 200:
+        return []
+    data = resp.json()
+    return data if isinstance(data, list) else []
+
+
+def get_link(api: PanshAPI, link_id: str) -> dict | None:
+    resp = api.request("GET", f"/api/shared-link/v1/links/{link_id}", timeout=20)
+    if resp.status_code == 200:
+        return resp.json() or {}
+    return None
+
+
+def check_link(api: PanshAPI, link: ShareLink) -> bool:
+    if not link.link_id:
+        return False
+    if link.kind == "anonymous":
+        return get_link(api, link.link_id) is not None
+    if link.target:
+        return any(item.get("id") == link.link_id
+                   for item in list_links(api, link.target, "realname"))
+    return get_link(api, link.link_id) is not None
+
+
+def wait_link_active(api: PanshAPI, link: ShareLink, *, timeout=60, interval=2) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if check_link(api, link):
+            return True
+        time.sleep(interval)
+    return False
+
+
+def _raise_api(resp: httpx.Response, prefix: str) -> None:
+    try:
+        data = resp.json()
+    except Exception:
+        data = {}
+    cause = data.get("cause") or data.get("message") or (resp.text or "")[:200]
+    raise ShareError(f"{prefix}：{cause}", code=data.get("code"), status=resp.status_code)
+
+
+def create_anonymous(path: str, *, preview=True, download=True, upload=False,
+                     days: int | None = 7, permanent=False, when: dt.datetime | None = None,
+                     password: str = "", title: str | None = None, limited_times: int = -1,
+                     verify: bool = True, verify_timeout: float = 60,
+                     api: PanshAPI | None = None) -> ShareLink:
+    api = api or PanshAPI()
+    target = resolve_target(path, api=api)
+    allow = anonymous_allow(preview=preview, download=download, upload=upload)
+    if not allow:
+        raise ShareError("至少选择一项权限")
+    expires = expires_at(days=days, permanent=permanent, when=when)
+    body = {
+        "item": {"id": target.docid, "type": "folder" if target.is_dir else "file", "allow": allow},
+        "title": title or target.name,
+        "expires_at": expires,
+        "password": password or "",
+        "limited_times": limited_times,
+    }
+    resp = api.request("POST", "/api/shared-link/v1/document/anonymous", json=body, timeout=30)
+    if resp.status_code == 202:
+        return ShareLink("anonymous", None, None, expires, False, True,
+                         "已提交分享申请，需管理员审批后生效", target=target)
+    if resp.status_code >= 400:
+        _raise_api(resp, "创建分享链接失败")
+    data = resp.json() or {}
+    link_id = data.get("id")
+    if not link_id:
+        raise ShareError("服务端未返回链接 id", status=resp.status_code)
+    link = ShareLink("anonymous", link_id, link_url(link_id), expires, False, False, "", target=target)
+    if verify:
+        link.active = wait_link_active(api, link, timeout=verify_timeout)
+        if not link.active:
+            link.message = "链接已创建，但暂未确认生效（可能触发限流/审批），请稍后重试或到网页版查看"
+    else:
+        link.active = True
+    return link
+
+
+def _get_or_create_realname_link(api: PanshAPI, target: Target) -> str:
+    for item in list_links(api, target, "realname"):
+        if item.get("id"):
+            return item["id"]
+    resp = api.request(
+        "POST",
+        "/api/shared-link/v1/document/realname",
+        json={"item": {"id": target.docid, "type": "folder" if target.is_dir else "file"}},
+        timeout=30,
+    )
+    if resp.status_code >= 400:
+        _raise_api(resp, "创建实名分享链接失败")
+    data = resp.json() or {}
+    if data.get("id"):
+        return data["id"]
+    raise ShareError("服务端未返回实名链接 id", status=resp.status_code)
+
+
+def _realname_inherit(api: PanshAPI, docid: str) -> bool:
+    try:
+        resp = api.request("POST", "/api/eacp/v1/perm2/get", json={"docid": docid}, timeout=20)
+        if resp.status_code == 200:
+            return bool((resp.json() or {}).get("inherit", True))
+    except Exception:
+        pass
+    return True
+
+
+def create_realname(path: str, *, recipients: Sequence[Recipient],
+                    preview=True, download=True, upload=False, modify=False, delete=False,
+                    days: int | None = 7, permanent=False, when: dt.datetime | None = None,
+                    verify: bool = True, verify_timeout: float = 60,
+                    api: PanshAPI | None = None) -> ShareLink:
+    api = api or PanshAPI()
+    target = resolve_target(path, api=api)
+    if not recipients:
+        raise ShareError("至少选择一个接收者")
+    allow = realname_allow(preview=preview, download=download, upload=upload, modify=modify, delete=delete)
+    if len(allow) <= 1:
+        raise ShareError("至少选择一项权限")
+    link_id = _get_or_create_realname_link(api, target)
+    end_us = expires_at_us(days=days, permanent=permanent, when=when)
+    inherit = _realname_inherit(api, target.docid)
+    perminfos = [
+        {"accessorid": r.accessorid, "accessortype": r.accessortype,
+         "allow": allow, "deny": [], "endtime": end_us}
+        for r in recipients
+    ]
+    body = {"docid": target.docid, "perminfos": perminfos, "inherit": inherit}
+    resp = api.request("POST", "/api/eacp/v1/perm2/set", json=body, timeout=30)
+    if resp.status_code >= 400:
+        _raise_api(resp, "设置实名权限失败")
+    try:
+        data = resp.json() or {}
+    except Exception:
+        data = {}
+    if data.get("result", 0) != 0:
+        raise ShareError(f"设置实名权限失败：{data}", code=data.get("code"), status=resp.status_code)
+    link = ShareLink("realname", link_id, link_url(link_id),
+                     expires_at(days=days, permanent=permanent, when=when),
+                     True, False, "", target=target)
+    if verify:
+        link.active = wait_link_active(api, link, timeout=verify_timeout)
+        if not link.active:
+            link.message = "实名权限已提交，但链接列表暂未确认，请稍后到网页版查看"
+    return link
+
+
+def search_recipients(api: PanshAPI, keyword: str, *, limit: int = 50,
+                      exclude_userid: str | None = None) -> list[Recipient]:
+    keyword = (keyword or "").strip()
+    if not keyword:
+        return []
+    resp = api.request("POST", "/api/eacp/v1/department/search",
+                       json={"key": keyword, "limit": limit, "start": 0}, timeout=20)
+    if resp.status_code >= 400:
+        _raise_api(resp, "搜索用户/部门失败")
+    data = resp.json() or {}
+    out: list[Recipient] = []
+    seen = set()
+    for item in data.get("userinfos", []) or []:
+        uid = item.get("userid") or item.get("id")
+        if not uid or (exclude_userid and uid == exclude_userid):
+            continue
+        key = ("user", uid)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(Recipient(uid, "user",
+                             item.get("name") or item.get("username") or uid,
+                             account=item.get("account") or item.get("username") or ""))
+    for item in data.get("depinfos", []) or []:
+        did = item.get("depid") or item.get("id")
+        if not did:
+            continue
+        key = ("department", did)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(Recipient(did, "department",
+                             item.get("name") or item.get("depname") or did,
+                             deppath=item.get("deppath") or item.get("path") or ""))
+    return out
+
+
+def delete(link_id: str, *, api: PanshAPI | None = None) -> int:
+    api = api or PanshAPI()
+    resp = api.request("DELETE", f"/api/shared-link/v1/document/anonymous/{link_id}", timeout=30)
+    if resp.status_code >= 400:
+        _raise_api(resp, "删除分享链接失败")
+    return resp.status_code
+
+
+def create(path: str, days: int = 7, password: str = "") -> str:
+    link = create_anonymous(path, days=days, password=password, verify=True)
+    if link.pending_approval:
+        raise ShareError(link.message)
+    if not link.active:
+        raise ShareError(link.message or "链接未生效")
+    print(link.url)
+    return link.link_id
+
+
+def _parse_to(values: list[str]) -> list[Recipient]:
+    recipients = []
+    for value in values or []:
+        kind, _, ident = value.partition(":")
+        kind = kind.strip().lower()
+        ident = ident.strip()
+        if kind not in ("user", "department") or not ident:
+            raise ShareError(f"无效的接收者：{value}（格式 user:<id> 或 department:<id>）")
+        recipients.append(Recipient(ident, kind))
+    return recipients
+
+
+def _link_dict(link: ShareLink) -> dict:
+    return {
+        "kind": link.kind,
+        "link_id": link.link_id,
+        "url": link.url,
+        "expires_at": link.expires_at,
+        "active": link.active,
+        "pending_approval": link.pending_approval,
+        "message": link.message,
+        "target": None if link.target is None else {
+            "docid": link.target.docid,
+            "name": link.target.name,
+            "is_dir": link.target.is_dir,
+        },
+    }
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("path", nargs="?", help="cloud path, P:\\\\ path, or bare name")
-    ap.add_argument("--days", type=int, default=7, help="expire in N days (default 7)")
-    ap.add_argument("--password", default="", help="optional link password")
-    ap.add_argument("--delete", metavar="LINK_ID", help="delete an existing link")
+    ap.add_argument("path", nargs="?", help="P:\\\\ path or cloud path")
+    ap.add_argument("--days", type=int, default=7)
+    ap.add_argument("--permanent", action="store_true")
+    ap.add_argument("--password", default="")
+    ap.add_argument("--preview", dest="preview", action="store_true", default=True)
+    ap.add_argument("--no-preview", dest="preview", action="store_false")
+    ap.add_argument("--download", dest="download", action="store_true", default=True)
+    ap.add_argument("--no-download", dest="download", action="store_false")
+    ap.add_argument("--upload", action="store_true")
+    ap.add_argument("--realname", action="store_true")
+    ap.add_argument("--to", action="append", default=[], help="user:<id> or department:<id>")
+    ap.add_argument("--delete", metavar="LINK_ID")
+    ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
+
     if args.delete:
-        delete(args.delete)
-    elif args.path:
         try:
-            create(args.path, args.days, args.password)
-        except Exception as exc:  # noqa: BLE001
+            print(delete(args.delete))
+        except Exception as exc:
             print(f"失败：{exc}", file=sys.stderr)
             sys.exit(1)
-    else:
+        return
+    if not args.path:
         ap.error("need a path or --delete LINK_ID")
+
+    try:
+        if args.realname:
+            link = create_realname(
+                args.path,
+                recipients=_parse_to(args.to),
+                preview=args.preview,
+                download=args.download,
+                upload=args.upload,
+                days=args.days,
+                permanent=args.permanent,
+            )
+        else:
+            link = create_anonymous(
+                args.path,
+                preview=args.preview,
+                download=args.download,
+                upload=args.upload,
+                days=args.days,
+                permanent=args.permanent,
+                password=args.password,
+            )
+    except Exception as exc:
+        print(f"失败：{exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.json:
+        print(json.dumps(_link_dict(link), ensure_ascii=False))
+    else:
+        if link.pending_approval:
+            print(link.message)
+        elif link.url:
+            print(link.url)
+        if link.message and link.url:
+            print(link.message, file=sys.stderr)
 
 
 if __name__ == "__main__":

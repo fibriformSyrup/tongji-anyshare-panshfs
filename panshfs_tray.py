@@ -15,6 +15,7 @@ from PIL import Image, ImageDraw, ImageFont
 ROOT = Path(__file__).resolve().parent
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 FS_SCRIPT = ROOT / "panshfs.py"
+SHARE_SCRIPT = ROOT / "share_dialog.py"
 MOUNT = os.environ.get("PANSHFS_MOUNT", "P:")
 CACHE = Path(os.path.expandvars(r"%LOCALAPPDATA%\panshfs\cache"))
 TMP = Path(os.path.expandvars(r"%LOCALAPPDATA%\panshfs\tmp"))
@@ -93,34 +94,17 @@ def clear_cache(icon=None, item=None) -> None:
 
 
 def share_link(icon=None, item=None) -> None:
-    import tkinter as tk
-    from tkinter import simpledialog
-
-    root = tk.Tk()
-    root.withdraw()
-    path = simpledialog.askstring("分享链接", "云端路径或 P:\\...（文件/文件夹）：", parent=root)
-    if not path:
-        root.destroy()
-        return
-    days = simpledialog.askinteger("分享链接", "有效期（天）：", initialvalue=7, parent=root)
-    root.destroy()
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        from pansh_share import create
-
-        link_id = create(path, days or 7, "")
-        url = f"https://yunpan.tongji.edu.cn/link/{link_id}"
-        root = tk.Tk()
-        root.withdraw()
-        root.clipboard_clear()
-        root.clipboard_append(url)
-        root.update()
-        root.destroy()
-        if icon:
-            icon.notify("链接已复制到剪贴板", "PanshFS")
+        subprocess.Popen(
+            [pythonw(), str(SHARE_SCRIPT), "--source", "tray"],
+            cwd=str(ROOT),
+            creationflags=flags,
+        )
     except Exception as exc:  # noqa: BLE001
-        logging.exception("share link failed")
+        logging.exception("share dialog launch failed")
         if icon:
-            icon.notify(f"创建失败：{exc}", "PanshFS")
+            icon.notify(f"无法打开分享窗口：{exc}", "PanshFS")
 
 
 def make_icon() -> Image.Image:
@@ -145,7 +129,7 @@ def main() -> None:
         pystray.MenuItem("卸载 P:", stop_fs, enabled=lambda item: mounted()),
         pystray.MenuItem("打开 P:", open_drive),
         pystray.MenuItem("打开网页版", open_web),
-        pystray.MenuItem("复制分享链接…", share_link),
+        pystray.MenuItem("分享…", share_link),
         pystray.MenuItem("清空缓存", clear_cache),
         pystray.MenuItem("退出", lambda icon, item: (stop_fs(), icon.stop())),
     )

@@ -101,6 +101,32 @@ class PanshAPI:
             raise ApiError(f"{path}: HTTP {resp.status_code} {resp.text[:300]}")
         return resp.json() if resp.text else {}
 
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict | None = None,
+        params: dict | list | None = None,
+        timeout: float = 60,
+    ) -> httpx.Response:
+        url = path if path.startswith("http") else BASE + path
+        last = None
+        for attempt in range(2):
+            last = self._http.request(
+                method,
+                url,
+                json=json,
+                params=params,
+                headers={"Authorization": f"Bearer {self._token}"},
+                timeout=timeout,
+            )
+            if last.status_code == 401 and attempt == 0:
+                self._refresh_auth()
+                continue
+            return last
+        return last
+
     # ---------- metadata ----------
 
     def resolve(self, namepath: str) -> dict:

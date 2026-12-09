@@ -1,0 +1,702 @@
+"""Standalone Tk share dialog for PanshFS.
+
+Launched by the tray or by the Explorer context menu. All network calls run on
+worker threads and are marshalled back to Tk via a queue, so the dialog never
+blocks and never creates Tk outside the main thread.
+"""
+import argparse
+import ctypes
+import datetime as dt
+import logging
+import os
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+import httpx
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+import pansh_share as ps  # noqa: E402
+from pansh_api import PanshAPI  # noqa: E402
+
+LOG = Path(os.path.expandvars(r"%LOCALAPPDATA%\panshfs\share.log"))
+LOG.parent.mkdir(parents=True, exist_ok=True)
+logging.basicConfig(filename=str(LOG), level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(message)s")
+
+PERM_TIERS = {
+    "仅在线预览": dict(preview=True, download=False, upload=False, delete=False),
+    "预览+下载": dict(preview=True, download=True, upload=False, delete=False),
+    "可编辑": dict(preview=True, download=True, upload=True, delete=False),
+    "可管理（含删除）": dict(preview=True, download=True, upload=True, delete=True),
+}
+
+
+def copy_to_clipboard(text: str) -> bool:
+    """Set CF_UNICODETEXT directly; avoids Tk's delayed-render clipboard."""
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 0x0002
+    k32 = ctypes.windll.kernel32
+    u32 = ctypes.windll.user32
+    k32.GlobalAlloc.restype = ctypes.c_void_p
+    k32.GlobalLock.restype = ctypes.c_void_p
+    u32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    buf = (text + "\0").encode("utf-16-le")
+    for _ in range(5):
+        if u32.OpenClipboard(None):
+            break
+        time.sleep(0.05)
+    else:
+        return False
+    try:
+        u32.EmptyClipboard()
+        handle = k32.GlobalAlloc(GMEM_MOVEABLE, len(buf))
+        if not handle:
+            return False
+        pointer = k32.GlobalLock(handle)
+        if not pointer:
+            k32.GlobalFree(handle)
+            return False
+        ctypes.memmove(pointer, buf, len(buf))
+        k32.GlobalUnlock(handle)
+        if not u32.SetClipboardData(CF_UNICODETEXT, handle):
+            k32.GlobalFree(handle)
+            return False
+        return True
+    finally:
+        u32.CloseClipboard()
+
+
+class ShareDialog:
+    def __init__(self, root: tk.Tk, initial_path: str = "", source: str = "cli"):
+        self.root = root
+        self.source = source
+        self.api: PanshAPI | None = None
+        self.target: ps.Target | None = None
+        self.anon_policy = ps.SharePolicy()
+        self.real_policy = ps.SharePolicy()
+        self.caps = ps.ShareCapabilities()
+        self.user: dict = {}
+        self.recipients: list[ps.Recipient] = []
+        self.search_results: list[ps.Recipient] = []
+        self._q: queue.Queue = queue.Queue()
+        self._search_gen = 0
+        self._busy = False
+        self._closed = False
+        self._pending_link: ps.ShareLink | None = None
+
+        self.path_var = tk.StringVar(value=initial_path)
+        self.status_var = tk.StringVar(value="正在连接 AnyShare…")
+        self.url_var = tk.StringVar()
+        self.mode_var = tk.StringVar(value="anonymous")
+        self.expiry_var = tk.StringVar(value="7")
+        self.custom_var = tk.StringVar()
+        self.password_var = tk.StringVar()
+        self.preview_var = tk.BooleanVar(value=True)
+        self.download_var = tk.BooleanVar(value=True)
+        self.upload_var = tk.BooleanVar(value=False)
+        self.perm_var = tk.StringVar(value="预览+下载")
+        self.search_var = tk.StringVar()
+
+        self._build()
+        self.root.protocol("WM_DELETE_WINDOW", self._close)
+        self.root.after(100, self._poll)
+        self._focus()
+        self._submit_init()
+        if initial_path:
+            self.root.after(400, self._resolve_path_async)
+
+    # ---------- UI ----------
+
+    def _build(self) -> None:
+        root = self.root
+        root.title("PanshFS 分享")
+        root.minsize(700, 580)
+        try:
+            root.iconbitmap(str(ROOT / "panshfs.ico"))
+        except Exception:
+            pass
+
+        main = ttk.Frame(root, padding=12)
+        main.pack(fill="both", expand=True)
+
+        path_frame = ttk.LabelFrame(main, text="目标", padding=8)
+        path_frame.pack(fill="x")
+        ttk.Label(path_frame, text="路径").grid(row=0, column=0, sticky="w")
+        self.path_entry = ttk.Entry(path_frame, textvariable=self.path_var)
+        self.path_entry.grid(row=0, column=1, sticky="ew", padx=6)
+        self.file_btn = ttk.Button(path_frame, text="选文件…", command=self._pick_file)
+        self.file_btn.grid(row=0, column=2)
+        self.dir_btn = ttk.Button(path_frame, text="选文件夹…", command=self._pick_dir)
+        self.dir_btn.grid(row=0, column=3, padx=(6, 0))
+        self.target_label = ttk.Label(path_frame, text="", foreground="#555")
+        self.target_label.grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        path_frame.columnconfigure(1, weight=1)
+        self.path_entry.bind("<Return>", lambda _e: self._resolve_path_async())
+
+        mode_frame = ttk.LabelFrame(main, text="可见范围", padding=8)
+        mode_frame.pack(fill="x", pady=(8, 0))
+        self.anon_radio = ttk.Radiobutton(
+            mode_frame, text="共享给任意用户（外部链接）",
+            variable=self.mode_var, value="anonymous", command=self._apply_mode)
+        self.anon_radio.pack(anchor="w")
+        self.real_radio = ttk.Radiobutton(
+            mode_frame, text="共享给指定用户（校内）",
+            variable=self.mode_var, value="realname", command=self._apply_mode)
+        self.real_radio.pack(anchor="w")
+
+        expiry_frame = ttk.LabelFrame(main, text="有效期", padding=8)
+        expiry_frame.pack(fill="x", pady=(8, 0))
+        for text, value in (("1 天", "1"), ("7 天", "7"), ("30 天", "30"),
+                            ("永久", "permanent"), ("自定义", "custom")):
+            ttk.Radiobutton(expiry_frame, text=text, variable=self.expiry_var,
+                            value=value, command=self._apply_expiry).pack(side="left", padx=(0, 8))
+        self.custom_entry = ttk.Entry(expiry_frame, textvariable=self.custom_var, width=18)
+        self.custom_entry.pack(side="left", padx=(8, 0))
+        self.custom_entry.configure(state="disabled")
+
+        self.options = ttk.Frame(main)
+        self.options.pack(fill="both", expand=True, pady=(8, 0))
+
+        # anonymous options
+        self.anon_frame = ttk.LabelFrame(self.options, text="匿名链接选项", padding=8)
+        self.password_label = ttk.Label(self.anon_frame, text="密码")
+        self.password_label.grid(row=0, column=0, sticky="w")
+        self.password_entry = ttk.Entry(self.anon_frame, textvariable=self.password_var, show="*")
+        self.password_entry.grid(row=0, column=1, sticky="ew", padx=6)
+        self.show_password = ttk.Checkbutton(
+            self.anon_frame, text="显示", command=self._toggle_password)
+        self.show_password.grid(row=0, column=2, sticky="w")
+        perm_frame = ttk.Frame(self.anon_frame)
+        perm_frame.grid(row=1, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Label(perm_frame, text="权限").pack(side="left")
+        ttk.Checkbutton(perm_frame, text="预览", variable=self.preview_var).pack(side="left", padx=(8, 0))
+        ttk.Checkbutton(perm_frame, text="下载", variable=self.download_var).pack(side="left", padx=(8, 0))
+        ttk.Checkbutton(perm_frame, text="上传", variable=self.upload_var).pack(side="left", padx=(8, 0))
+        self.anon_frame.columnconfigure(1, weight=1)
+
+        # realname options
+        self.real_frame = ttk.LabelFrame(self.options, text="指定用户/部门", padding=8)
+        search_row = ttk.Frame(self.real_frame)
+        search_row.pack(fill="x")
+        ttk.Label(search_row, text="搜索").pack(side="left")
+        self.search_entry = ttk.Entry(search_row, textvariable=self.search_var)
+        self.search_entry.pack(side="left", fill="x", expand=True, padx=6)
+        self.search_btn = ttk.Button(search_row, text="搜索", command=self._search)
+        self.search_btn.pack(side="left")
+        self.search_entry.bind("<Return>", lambda _e: self._search())
+
+        self.search_tree = ttk.Treeview(
+            self.real_frame, columns=("name", "type", "extra"),
+            show="headings", height=6, selectmode="extended")
+        for column, title, width in (("name", "名称", 240), ("type", "类型", 80), ("extra", "账号/部门", 220)):
+            self.search_tree.heading(column, text=title)
+            self.search_tree.column(column, width=width, anchor="w")
+        self.search_tree.pack(fill="both", expand=True, pady=(6, 0))
+        self.add_btn = ttk.Button(self.real_frame, text="添加所选", command=self._add_selected)
+        self.add_btn.pack(anchor="w", pady=(6, 0))
+
+        perm_row = ttk.Frame(self.real_frame)
+        perm_row.pack(fill="x", pady=(6, 0))
+        ttk.Label(perm_row, text="权限档").pack(side="left")
+        self.perm_combo = ttk.Combobox(
+            perm_row, textvariable=self.perm_var, state="readonly",
+            values=list(PERM_TIERS.keys()), width=18)
+        self.perm_combo.pack(side="left", padx=(6, 0))
+        ttk.Label(perm_row, text="（统一应用到所有接收者）", foreground="#666").pack(side="left", padx=(6, 0))
+
+        self.recip_tree = ttk.Treeview(
+            self.real_frame, columns=("name", "type", "extra"),
+            show="headings", height=5, selectmode="extended")
+        for column, title, width in (("name", "名称", 240), ("type", "类型", 80), ("extra", "账号/部门", 220)):
+            self.recip_tree.heading(column, text=title)
+            self.recip_tree.column(column, width=width, anchor="w")
+        self.recip_tree.pack(fill="both", expand=True, pady=(6, 0))
+        self.remove_btn = ttk.Button(self.real_frame, text="移除所选", command=self._remove_selected)
+        self.remove_btn.pack(anchor="w", pady=(6, 0))
+
+        result_frame = ttk.LabelFrame(main, text="链接", padding=8)
+        result_frame.pack(fill="x", pady=(8, 0))
+        self.url_entry = ttk.Entry(result_frame, textvariable=self.url_var, state="readonly")
+        self.url_entry.pack(side="left", fill="x", expand=True)
+        self.copy_btn = ttk.Button(result_frame, text="复制", command=self._copy_url, state="disabled")
+        self.copy_btn.pack(side="left", padx=(6, 0))
+
+        status_frame = ttk.Frame(main)
+        status_frame.pack(fill="x", pady=(8, 0))
+        self.status_label = ttk.Label(status_frame, textvariable=self.status_var,
+                                      wraplength=620, foreground="#444")
+        self.status_label.pack(side="left", fill="x", expand=True)
+        self.progress = ttk.Progressbar(status_frame, mode="indeterminate", length=120)
+        self.progress.pack(side="right")
+
+        button_frame = ttk.Frame(main)
+        button_frame.pack(fill="x", pady=(8, 0))
+        self.create_btn = ttk.Button(button_frame, text="创建分享链接", command=self._create)
+        self.create_btn.pack(side="left")
+        self.retry_btn = ttk.Button(button_frame, text="重新检测", command=self._retry, state="disabled")
+        self.retry_btn.pack(side="left", padx=(8, 0))
+        ttk.Button(button_frame, text="关闭", command=self._close).pack(side="right")
+
+        self._apply_mode()
+        self._apply_expiry()
+
+    def _toggle_password(self) -> None:
+        self.password_entry.configure(show="" if self.show_password.instate(["selected"]) else "*")
+
+    def _apply_mode(self) -> None:
+        if self.mode_var.get() == "anonymous":
+            self.real_frame.pack_forget()
+            self.anon_frame.pack(fill="both", expand=True)
+            required = self.anon_policy.must_set_password
+            self.password_label.configure(text="密码（必填）" if required else "密码")
+            self.create_btn.configure(text="创建匿名链接")
+        else:
+            self.anon_frame.pack_forget()
+            self.real_frame.pack(fill="both", expand=True)
+            self.create_btn.configure(text="创建实名分享")
+
+    def _apply_expiry(self) -> None:
+        state = "normal" if self.expiry_var.get() == "custom" else "disabled"
+        self.custom_entry.configure(state=state)
+
+    # ---------- focus ----------
+
+    def _focus(self) -> None:
+        self.root.deiconify()
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.root.after(300, lambda: self.root.attributes("-topmost", False))
+        for delay in (50, 150, 400, 900):
+            self.root.after(delay, self._focus_entry)
+
+    def _focus_entry(self) -> None:
+        try:
+            self.root.focus_force()
+            self.path_entry.focus_set()
+            self.path_entry.select_range(0, "end")
+            self.path_entry.icursor("end")
+        except Exception:
+            pass
+
+    # ---------- worker plumbing ----------
+
+    def _submit(self, work, on_ok, on_err=None) -> None:
+        def run() -> None:
+            try:
+                result = work()
+            except BaseException as exc:  # noqa: BLE001
+                self._q.put(("err", exc, on_err))
+            else:
+                self._q.put(("ok", result, on_ok))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _poll(self) -> None:
+        if self._closed:
+            return
+        try:
+            while True:
+                kind, payload, callback = self._q.get_nowait()
+                if kind == "err":
+                    logging.error("worker error: %r", payload)
+                    if callback:
+                        try:
+                            callback(payload)
+                        except Exception:
+                            logging.exception("error callback failed")
+                    else:
+                        self._on_error(payload)
+                elif callback:
+                    try:
+                        callback(payload)
+                    except Exception:
+                        logging.exception("callback failed")
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll)
+
+    # ---------- init ----------
+
+    def _submit_init(self) -> None:
+        self._set_status("正在连接 AnyShare…")
+        self._submit(self._init_work, self._on_init_ok, self._on_init_error)
+
+    def _init_work(self):
+        api = PanshAPI()
+        anon = ps.get_anonymous_config(api)
+        real = ps.get_realname_config(api)
+        caps = ps.get_share_capabilities(api)
+        user = ps.current_user(api)
+        return api, anon, real, caps, user
+
+    def _on_init_ok(self, result) -> None:
+        self.api, anon, real, caps, user = result
+        self.anon_policy = ps.normalize_policy(anon, kind="anonymous")
+        self.real_policy = ps.normalize_policy(real, kind="realname")
+        self.caps = caps
+        self.user = user
+
+        if not caps.out_link:
+            self.anon_radio.state(["disabled"])
+        if not caps.inner_link:
+            self.real_radio.state(["disabled"])
+        if not caps.out_link and not caps.inner_link:
+            self._set_status("当前账号没有分享权限")
+            self.create_btn.configure(state="disabled")
+            return
+
+        if self.mode_var.get() == "anonymous" and not caps.out_link:
+            self.mode_var.set("realname")
+        if self.mode_var.get() == "realname" and not caps.inner_link:
+            self.mode_var.set("anonymous")
+        self._apply_mode()
+
+        policy = self.anon_policy if self.mode_var.get() == "anonymous" else self.real_policy
+        if policy.max_days is not None and policy.max_days < 7:
+            self.expiry_var.set(str(policy.max_days) if policy.max_days in (1, 7, 30) else "custom")
+        else:
+            self.expiry_var.set("7")
+        self._apply_expiry()
+        self._set_status("就绪")
+        self._enable_controls(True)
+        if self.path_var.get().strip():
+            self._resolve_path_async()
+
+    def _on_init_error(self, exc) -> None:
+        logging.error("init failed: %r", exc)
+        self._set_status("无法连接 AnyShare，请检查登录（python -m pansh --profile tongji login）")
+        self.create_btn.configure(state="disabled")
+
+    # ---------- path ----------
+
+    def _pick_file(self) -> None:
+        try:
+            path = filedialog.askopenfilename(initialdir=ps.MOUNT + "\\", title="选择 P: 盘文件")
+        except Exception:
+            path = filedialog.askopenfilename(title="选择文件")
+        if path:
+            self._set_path(path)
+
+    def _pick_dir(self) -> None:
+        try:
+            path = filedialog.askdirectory(initialdir=ps.MOUNT + "\\", title="选择 P: 盘文件夹")
+        except Exception:
+            path = filedialog.askdirectory(title="选择文件夹")
+        if path:
+            self._set_path(path)
+
+    def _set_path(self, path: str) -> None:
+        drive = os.path.splitdrive(path)[0].upper()
+        if drive and drive != ps.MOUNT.upper():
+            self._set_status(f"只支持 {ps.MOUNT} 盘里的文件/文件夹")
+            return
+        self.path_var.set(path)
+        self._resolve_path_async()
+
+    def _resolve_path_async(self) -> None:
+        path = self.path_var.get().strip()
+        if not path:
+            return
+        if not self.api:
+            self._set_status("正在连接 AnyShare…")
+            return
+        self._submit(lambda: ps.resolve_target(path, api=self.api),
+                     self._on_target, self._on_path_error)
+
+    def _on_target(self, target: ps.Target) -> None:
+        self.target = target
+        kind = "文件夹" if target.is_dir else "文件"
+        self.target_label.configure(text=f"{target.name}（{kind}）")
+        self._set_status("就绪")
+
+    def _on_path_error(self, exc) -> None:
+        self.target = None
+        self.target_label.configure(text="")
+        self._set_status(str(exc) if isinstance(exc, ps.ShareError) else f"路径解析失败：{exc}")
+
+    # ---------- search / recipients ----------
+
+    def _search(self) -> None:
+        keyword = self.search_var.get().strip()
+        if not keyword or not self.api:
+            return
+        self._search_gen += 1
+        generation = self._search_gen
+        self._set_status("搜索中…")
+        self._submit(lambda: ps.search_recipients(self.api, keyword),
+                     lambda results: self._on_search(results, generation),
+                     self._on_error)
+
+    def _on_search(self, results, generation: int) -> None:
+        if generation != self._search_gen:
+            return
+        self.search_results = results
+        self.search_tree.delete(*self.search_tree.get_children())
+        for index, recipient in enumerate(results):
+            kind = {"user": "用户", "department": "部门"}.get(recipient.accessortype, recipient.accessortype)
+            extra = recipient.account or recipient.deppath or ""
+            self.search_tree.insert("", "end", iid=str(index),
+                                    values=(recipient.name, kind, extra))
+        self._set_status(f"找到 {len(results)} 项")
+
+    def _add_selected(self) -> None:
+        for iid in self.search_tree.selection():
+            recipient = self.search_results[int(iid)]
+            key = (recipient.accessortype, recipient.accessorid)
+            if any((item.accessortype, item.accessorid) == key for item in self.recipients):
+                continue
+            self.recipients.append(recipient)
+        self._refresh_recipients()
+
+    def _remove_selected(self) -> None:
+        indices = sorted((int(iid) for iid in self.recip_tree.selection()), reverse=True)
+        for index in indices:
+            del self.recipients[index]
+        self._refresh_recipients()
+
+    def _refresh_recipients(self) -> None:
+        self.recip_tree.delete(*self.recip_tree.get_children())
+        for index, recipient in enumerate(self.recipients):
+            kind = {"user": "用户", "department": "部门"}.get(recipient.accessortype, recipient.accessortype)
+            extra = recipient.account or recipient.deppath or ""
+            self.recip_tree.insert("", "end", iid=str(index),
+                                   values=(recipient.name, kind, extra))
+        self._set_status(f"已选 {len(self.recipients)} 个接收者")
+
+    # ---------- create ----------
+
+    def _expiry_args(self) -> dict | None:
+        value = self.expiry_var.get()
+        policy = self.anon_policy if self.mode_var.get() == "anonymous" else self.real_policy
+        if value == "permanent":
+            return {"days": None, "permanent": True, "when": None}
+        if value == "custom":
+            text = self.custom_var.get().strip()
+            for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d", "%Y/%m/%d"):
+                try:
+                    when = dt.datetime.strptime(text, fmt).astimezone()
+                except ValueError:
+                    continue
+                if when <= dt.datetime.now().astimezone():
+                    self._set_status("自定义时间必须晚于现在")
+                    return None
+                if policy.max_days is not None:
+                    if (when - dt.datetime.now().astimezone()).days > policy.max_days:
+                        self._set_status(f"该策略最长只能设置 {policy.max_days} 天")
+                        return None
+                return {"days": None, "permanent": False, "when": when}
+            self._set_status("自定义时间格式：YYYY-MM-DD 或 YYYY-MM-DD HH:MM")
+            return None
+        days = int(value)
+        if policy.max_days is not None and days > policy.max_days:
+            self._set_status(f"该策略最长只能设置 {policy.max_days} 天")
+            return None
+        return {"days": days, "permanent": False, "when": None}
+
+    def _create(self) -> None:
+        if self._busy:
+            return
+        if not self.api:
+            self._set_status("正在连接 AnyShare…")
+            return
+        path = self.path_var.get().strip()
+        if not path:
+            self._set_status("请先选择文件或文件夹")
+            self.path_entry.focus_set()
+            return
+        mode = self.mode_var.get()
+        if mode == "anonymous":
+            if not (self.preview_var.get() or self.download_var.get() or self.upload_var.get()):
+                self._set_status("至少选择一项权限")
+                return
+            if self.anon_policy.must_set_password and not self.password_var.get().strip():
+                self._set_status("该策略要求设置密码")
+                self.password_entry.focus_set()
+                return
+        else:
+            if not self.recipients:
+                self._set_status("请先添加至少一个用户或部门")
+                return
+        expiry = self._expiry_args()
+        if expiry is None:
+            return
+
+        self._busy = True
+        self._enable_controls(False)
+        self.progress.start(12)
+        self._set_status("正在创建…")
+
+        if mode == "anonymous":
+            work = lambda: ps.create_anonymous(  # noqa: E731
+                path,
+                preview=self.preview_var.get(),
+                download=self.download_var.get(),
+                upload=self.upload_var.get(),
+                password=self.password_var.get().strip(),
+                api=self.api,
+                **expiry,
+            )
+        else:
+            tier = PERM_TIERS[self.perm_var.get()]
+            work = lambda: ps.create_realname(  # noqa: E731
+                path,
+                recipients=list(self.recipients),
+                api=self.api,
+                **tier,
+                **expiry,
+            )
+        self._submit(work, self._on_created, self._on_error)
+
+    def _on_created(self, link: ps.ShareLink) -> None:
+        self._busy = False
+        self.progress.stop()
+        self._enable_controls(True)
+        self._pending_link = link
+        if link.target:
+            self.target = link.target
+            kind = "文件夹" if link.target.is_dir else "文件"
+            self.target_label.configure(text=f"{link.target.name}（{kind}）")
+
+        if link.pending_approval:
+            self.url_var.set("")
+            self.copy_btn.configure(state="disabled")
+            self.retry_btn.configure(state="disabled")
+            self._set_status(link.message or "已提交分享申请，需管理员审批后生效")
+            return
+
+        self.url_var.set(link.url or "")
+        if link.active:
+            self.copy_btn.configure(state="normal")
+            self.retry_btn.configure(state="disabled")
+            copied = copy_to_clipboard(link.url or "")
+            if not copied:
+                try:
+                    self.root.clipboard_clear()
+                    self.root.clipboard_append(link.url or "")
+                    self.root.update()
+                    copied = True
+                except Exception:
+                    copied = False
+            suffix = "；指定用户需登录 AnyShare 后访问" if link.kind == "realname" else ""
+            self._set_status(("链接已复制到剪贴板" if copied else "链接已生成，请手动复制") + suffix)
+        else:
+            self.copy_btn.configure(state="disabled")
+            self.retry_btn.configure(state="normal")
+            self._set_status(link.message or "链接已创建，但尚未确认生效")
+
+    def _retry(self) -> None:
+        if not self._pending_link or not self._pending_link.link_id or not self.api:
+            return
+        self._set_status("正在重新检测…")
+        self._submit(lambda: ps.wait_link_active(self.api, self._pending_link, timeout=30),
+                     self._on_retry, self._on_error)
+
+    def _on_retry(self, active: bool) -> None:
+        link = self._pending_link
+        if active and link:
+            link.active = True
+            self.copy_btn.configure(state="normal")
+            self.retry_btn.configure(state="disabled")
+            copy_to_clipboard(link.url or "")
+            self._set_status("链接已生效并复制到剪贴板")
+        else:
+            self._set_status("仍未生效，请稍后再试或到网页版查看")
+
+    def _on_error(self, exc) -> None:
+        self._busy = False
+        self.progress.stop()
+        self._enable_controls(True)
+        if isinstance(exc, ps.ShareError):
+            message = str(exc)
+        elif isinstance(exc, FileNotFoundError):
+            message = "路径不存在或无权限"
+        elif isinstance(exc, (httpx.TimeoutException, httpx.ConnectError)):
+            message = "网络错误或登录已过期，请重试"
+        else:
+            logging.error("share failed: %r", exc,
+                          exc_info=(type(exc), exc, exc.__traceback__))
+            message = f"操作失败：{exc}"
+        self._set_status(message)
+
+    # ---------- misc ----------
+
+    def _copy_url(self) -> None:
+        url = self.url_var.get().strip()
+        if not url:
+            return
+        copied = copy_to_clipboard(url)
+        if not copied:
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(url)
+                self.root.update()
+                copied = True
+            except Exception:
+                copied = False
+        self._set_status("已复制到剪贴板" if copied else "复制失败，请手动选择复制")
+
+    def _set_status(self, text: str) -> None:
+        self.status_var.set(text)
+        try:
+            self.root.update_idletasks()
+        except Exception:
+            pass
+
+    def _enable_controls(self, enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
+        for widget in (self.path_entry, self.file_btn, self.dir_btn,
+                       self.search_entry, self.search_btn, self.add_btn,
+                       self.remove_btn, self.create_btn):
+            try:
+                widget.configure(state=state)
+            except Exception:
+                pass
+        try:
+            self.perm_combo.configure(state="readonly" if enabled else "disabled")
+        except Exception:
+            pass
+
+    def _close(self) -> None:
+        self._closed = True
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("path", nargs="?", default="")
+    parser.add_argument("--source", default="cli")
+    args = parser.parse_args(argv)
+
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+    root = tk.Tk()
+
+    def report_callback_exception(exc, value, tb):
+        logging.error("Tk callback error", exc_info=(exc, value, tb))
+        try:
+            messagebox.showerror("PanshFS 分享", f"界面错误：{value}")
+        except Exception:
+            pass
+
+    root.report_callback_exception = report_callback_exception
+    ShareDialog(root, initial_path=args.path, source=args.source)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
