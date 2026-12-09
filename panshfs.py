@@ -501,7 +501,7 @@ def main() -> None:
         reject_irp_prior_to_transact0=0,
     )
     fs.start()
-    print(f"mounted {MOUNTPOINT} (read/write). Ctrl+C to unmount.")
+    logging.info("mounted %s (read/write)", MOUNTPOINT)
     try:
         while True:
             time.sleep(1)
@@ -509,7 +509,7 @@ def main() -> None:
         pass
     finally:
         fs.stop()
-        print("unmounted")
+        logging.info("unmounted")
 
 
 if __name__ == "__main__":

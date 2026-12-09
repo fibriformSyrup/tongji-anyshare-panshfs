@@ -13,6 +13,7 @@ import pystray
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 FS_SCRIPT = ROOT / "panshfs.py"
 MOUNT = os.environ.get("PANSHFS_MOUNT", "P:")
 CACHE = Path(os.path.expandvars(r"%LOCALAPPDATA%\panshfs\cache"))
@@ -39,11 +40,16 @@ def start_fs(icon=None, item=None) -> None:
     if _proc and _proc.poll() is None:
         return
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    _proc = subprocess.Popen(
-        [pythonw(), str(FS_SCRIPT)],
-        cwd=str(ROOT),
-        creationflags=flags,
-    )
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    console = LOG.parent / "fs-console.log"
+    with open(console, "ab") as out:
+        _proc = subprocess.Popen(
+            [pythonw(), str(FS_SCRIPT)],
+            cwd=str(ROOT),
+            creationflags=flags,
+            stdout=out,
+            stderr=out,
+        )
     for _ in range(60):
         if mounted():
             break

@@ -25,6 +25,12 @@ class ApiError(Exception):
     pass
 
 
+def _cli_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
 class PanshAPI:
     def __init__(self, logger=None):
         self.log = logger or (lambda *args, **kwargs: None)
@@ -57,6 +63,7 @@ class PanshAPI:
                 [sys.executable, "-m", "pansh", "--profile", PROFILE, "--plain", "--no-color", "whoami"],
                 capture_output=True,
                 timeout=90,
+                env=_cli_env(),
             )
             self._reload_auth()
 
@@ -65,6 +72,8 @@ class PanshAPI:
             [sys.executable, "-m", "pansh", "--profile", PROFILE, "--plain", "--no-color", "whoami", "--json"],
             text=True,
             encoding="utf-8",
+            errors="replace",
+            env=_cli_env(),
         )
         return json.loads(out[out.index("{"):])["home"].strip("/")
 
