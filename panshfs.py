@@ -34,6 +34,7 @@ CACHE = Path(os.path.expandvars(r"%LOCALAPPDATA%\panshfs\cache"))
 TMP = Path(os.path.expandvars(r"%LOCALAPPDATA%\panshfs\tmp"))
 LOGFILE = Path(os.path.expandvars(r"%LOCALAPPDATA%\panshfs\panshfs.log"))
 MOUNTPOINT = os.environ.get("PANSHFS_MOUNT", "P:")
+RANGE_THRESHOLD = 64 * 1024 * 1024  # above this, serve reads with HTTP Range
 DEFAULT_SD = SecurityDescriptor.from_string("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)")
 EPOCH_1601 = 11644473600
 WRITE_ACCESS = 0x2 | 0x4 | 0x10 | 0x100 | 0x40000000  # data/EA/attrs/generic write; DELETE handled in cleanup
@@ -101,6 +102,7 @@ class PanshFS(BaseFileSystemOperations):
         self._home = self.api.home
         self._lock = threading.RLock()
         self._download_locks: dict[str, threading.Lock] = {}
+        self._url_cache: dict[str, tuple[float, str]] = {}
         self._path_cache: dict[str, tuple[float, Ctx | None]] = {}
         self._list_cache: dict[str, tuple[float, list[Ctx]]] = {}
 
@@ -193,6 +195,17 @@ class PanshFS(BaseFileSystemOperations):
         key = hashlib.sha1(f"{ctx.docid}|{ctx.rev}|{ctx.size}|{ctx.modified}".encode()).hexdigest()
         return CACHE / key
 
+    def _download_url(self, ctx: Ctx) -> str:
+        now = time.time()
+        with self._lock:
+            hit = self._url_cache.get(ctx.docid)
+            if hit and now - hit[0] < 60:
+                return hit[1]
+        url = self.api.download_url(ctx.docid)
+        with self._lock:
+            self._url_cache[ctx.docid] = (now, url)
+        return url
+
     def _ensure_cached(self, ctx: Ctx) -> Path:
         if ctx.local_path and os.path.exists(ctx.local_path):
             return Path(ctx.local_path)
@@ -204,7 +217,7 @@ class PanshFS(BaseFileSystemOperations):
         with lock:
             if final.exists() and final.stat().st_size == ctx.size:
                 return final
-            url = self.api.download_url(ctx.docid)
+            url = self._download_url(ctx)
             logging.info("downloading %s (%s bytes)", ctx.path, ctx.size)
             tmp = final.with_suffix(".part")
             with httpx.stream("GET", url, verify=False, timeout=None, follow_redirects=True) as resp:
@@ -349,6 +362,24 @@ class PanshFS(BaseFileSystemOperations):
         if ctx.local_path and os.path.exists(ctx.local_path):
             path = Path(ctx.local_path)
             size = path.stat().st_size
+        elif ctx.size > RANGE_THRESHOLD:
+            if length <= 0 or offset >= ctx.size:
+                raise NTStatusEndOfFile()
+            end = min(offset + length, ctx.size) - 1
+            url = self._download_url(ctx)
+            resp = httpx.get(
+                url,
+                headers={"Range": f"bytes={offset}-{end}"},
+                verify=False,
+                timeout=120,
+                follow_redirects=True,
+            )
+            if resp.status_code == 206:
+                return resp.content
+            if resp.status_code == 200:
+                return resp.content[offset:offset + length]
+            resp.raise_for_status()
+            raise NTStatusEndOfFile()
         else:
             path = self._ensure_cached(ctx)
             size = ctx.size
