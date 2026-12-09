@@ -44,9 +44,19 @@ def copy_to_clipboard(text: str) -> bool:
     GMEM_MOVEABLE = 0x0002
     k32 = ctypes.windll.kernel32
     u32 = ctypes.windll.user32
+    k32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
     k32.GlobalAlloc.restype = ctypes.c_void_p
+    k32.GlobalLock.argtypes = [ctypes.c_void_p]
     k32.GlobalLock.restype = ctypes.c_void_p
+    k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    k32.GlobalFree.argtypes = [ctypes.c_void_p]
+    k32.GlobalFree.restype = ctypes.c_void_p
     u32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    u32.SetClipboardData.restype = ctypes.c_void_p
+    u32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    u32.OpenClipboard.restype = ctypes.c_bool
+    u32.EmptyClipboard.restype = ctypes.c_bool
+    u32.CloseClipboard.restype = ctypes.c_bool
     buf = (text + "\0").encode("utf-16-le")
     for _ in range(5):
         if u32.OpenClipboard(None):
@@ -677,7 +687,11 @@ class ShareDialog:
         if link.active:
             self.copy_btn.configure(state="normal")
             self.retry_btn.configure(state="disabled")
-            copied = copy_to_clipboard(link.url or "")
+            try:
+                copied = copy_to_clipboard(link.url or "")
+            except Exception:
+                logging.exception("clipboard copy failed")
+                copied = False
             if not copied:
                 try:
                     self.root.clipboard_clear()
@@ -706,7 +720,10 @@ class ShareDialog:
             link.active = True
             self.copy_btn.configure(state="normal")
             self.retry_btn.configure(state="disabled")
-            copy_to_clipboard(link.url or "")
+            try:
+                copy_to_clipboard(link.url or "")
+            except Exception:
+                logging.exception("clipboard copy failed")
             self._set_status("链接已生效并复制到剪贴板")
         else:
             self._set_status("仍未生效，请稍后再试或到网页版查看")
@@ -733,7 +750,11 @@ class ShareDialog:
         url = self.url_var.get().strip()
         if not url:
             return
-        copied = copy_to_clipboard(url)
+        try:
+            copied = copy_to_clipboard(url)
+        except Exception:
+            logging.exception("clipboard copy failed")
+            copied = False
         if not copied:
             try:
                 self.root.clipboard_clear()
