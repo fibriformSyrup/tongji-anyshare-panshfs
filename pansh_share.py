@@ -7,6 +7,8 @@ import argparse
 import datetime as dt
 import json
 import os
+import sys
+import time
 
 import httpx
 
@@ -64,6 +66,13 @@ def create(path: str, days: int = 7, password: str = "") -> str:
     )
     resp.raise_for_status()
     link_id = resp.json()["id"]
+    for attempt in range(5):
+        check = httpx.get(f"{BASE}/api/shared-link/v1/links/{link_id}", timeout=20)
+        if check.status_code == 200:
+            break
+        if attempt == 4:
+            raise RuntimeError("分享链接未生效（可能触发学校限流/审批），请稍后重试")
+        time.sleep(2)
     print(f"{BASE}/link/{link_id}")
     return link_id
 
@@ -87,7 +96,11 @@ def main() -> None:
     if args.delete:
         delete(args.delete)
     elif args.path:
-        create(args.path, args.days, args.password)
+        try:
+            create(args.path, args.days, args.password)
+        except Exception as exc:  # noqa: BLE001
+            print(f"失败：{exc}", file=sys.stderr)
+            sys.exit(1)
     else:
         ap.error("need a path or --delete LINK_ID")
 
