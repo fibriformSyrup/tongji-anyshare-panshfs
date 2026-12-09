@@ -36,7 +36,7 @@ LOGFILE = Path(os.path.expandvars(r"%LOCALAPPDATA%\panshfs\panshfs.log"))
 MOUNTPOINT = os.environ.get("PANSHFS_MOUNT", "P:")
 DEFAULT_SD = SecurityDescriptor.from_string("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)")
 EPOCH_1601 = 11644473600
-WRITE_ACCESS = 0x2 | 0x4 | 0x10 | 0x100 | 0x10000 | 0x40000000
+WRITE_ACCESS = 0x2 | 0x4 | 0x10 | 0x100 | 0x40000000  # data/EA/attrs/generic write; DELETE handled in cleanup
 FILE_DIRECTORY_FILE = 0x1
 FSP_CLEANUP_DELETE = 0x01
 
@@ -176,7 +176,9 @@ class PanshFS(BaseFileSystemOperations):
 
     def _new_temp(self) -> str:
         TMP.mkdir(parents=True, exist_ok=True)
-        return str(TMP / uuid.uuid4().hex)
+        path = TMP / uuid.uuid4().hex
+        path.touch()
+        return str(path)
 
     def _discard(self, ctx: Ctx) -> None:
         if ctx.local_path and ctx.temp:
@@ -339,6 +341,8 @@ class PanshFS(BaseFileSystemOperations):
         ctx = file_context
         if ctx.is_dir:
             raise NTStatusNotADirectory()
+        if ctx.is_new and not ctx.local_path:
+            raise NTStatusEndOfFile()
         if ctx.local_path and os.path.exists(ctx.local_path):
             path = Path(ctx.local_path)
             size = path.stat().st_size
