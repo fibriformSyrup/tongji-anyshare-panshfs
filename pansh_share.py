@@ -449,6 +449,27 @@ def search_recipients(api: PanshAPI, keyword: str, *, limit: int = 50,
     return out
 
 
+def department_roots(api: PanshAPI) -> list[dict]:
+    resp = api.request("POST", "/api/eacp/v1/department/getroots", json={}, timeout=20)
+    if resp.status_code != 200:
+        return []
+    return (resp.json() or {}).get("depinfos", []) or []
+
+
+def department_children(api: PanshAPI, depid: str) -> tuple[list[dict], list[dict]]:
+    deps: list[dict] = []
+    users: list[dict] = []
+    resp = api.request("POST", "/api/eacp/v1/department/getsubdeps",
+                       json={"depid": depid}, timeout=20)
+    if resp.status_code == 200:
+        deps = (resp.json() or {}).get("depinfos", []) or []
+    resp = api.request("POST", "/api/eacp/v1/department/getsubusers",
+                       json={"depid": depid}, timeout=20)
+    if resp.status_code == 200:
+        users = (resp.json() or {}).get("userinfos", []) or []
+    return deps, users
+
+
 def delete(link_id: str, *, api: PanshAPI | None = None) -> int:
     api = api or PanshAPI()
     resp = api.request("DELETE", f"/api/shared-link/v1/document/anonymous/{link_id}", timeout=30)

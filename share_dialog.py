@@ -73,6 +73,100 @@ def copy_to_clipboard(text: str) -> bool:
         u32.CloseClipboard()
 
 
+class DepartmentPicker:
+    """Lazy department/user tree backed by /eacp/v1/department/*."""
+
+    def __init__(self, parent):
+        self.parent = parent
+        self.win = tk.Toplevel(parent.root)
+        self.win.title("选择部门/用户")
+        self.win.geometry("640x560")
+        self.win.transient(parent.root)
+        self.win.grab_set()
+        self.items: dict[str, ps.Recipient] = {}
+        self.loaded: set[str] = set()
+
+        self.tree = ttk.Treeview(self.win, columns=("type",), show="tree headings",
+                                 selectmode="extended")
+        self.tree.heading("#0", text="名称")
+        self.tree.heading("type", text="类型")
+        self.tree.column("#0", width=440)
+        self.tree.column("type", width=80)
+        self.tree.pack(fill="both", expand=True, padx=10, pady=10)
+        self.tree.bind("<<TreeviewOpen>>", self._on_open)
+
+        buttons = ttk.Frame(self.win)
+        buttons.pack(fill="x", padx=10, pady=(0, 10))
+        ttk.Button(buttons, text="添加所选", command=self._add).pack(side="left")
+        ttk.Button(buttons, text="关闭", command=self.win.destroy).pack(side="right")
+
+        parent._submit(ps.department_roots, self._load_roots, self._error)
+
+    def _load_roots(self, deps) -> None:
+        for dep in deps:
+            depid = dep.get("depid") or dep.get("id")
+            if not depid:
+                continue
+            iid = f"dep:{depid}"
+            self.items[iid] = ps.Recipient(depid, "department", dep.get("name") or depid)
+            self.tree.insert("", "end", iid=iid, text=self.items[iid].name, values=("部门",))
+            self.tree.insert(iid, "end", iid=iid + ":placeholder", text="", values=("",))
+
+    def _on_open(self, _event=None) -> None:
+        iid = self.tree.focus()
+        if not iid.startswith("dep:") or iid in self.loaded:
+            return
+        self.loaded.add(iid)
+        for child in self.tree.get_children(iid):
+            if child.endswith(":placeholder"):
+                self.tree.delete(child)
+        depid = iid[4:]
+        self.parent._submit(
+            lambda: ps.department_children(self.parent.api, depid),
+            lambda data: self._load_children(iid, data),
+            self._error,
+        )
+
+    def _load_children(self, iid: str, data) -> None:
+        deps, users = data
+        for dep in deps:
+            depid = dep.get("depid") or dep.get("id")
+            if not depid:
+                continue
+            child = f"dep:{depid}"
+            if child in self.items:
+                continue
+            self.items[child] = ps.Recipient(depid, "department", dep.get("name") or depid)
+            self.tree.insert(iid, "end", iid=child, text=self.items[child].name, values=("部门",))
+            self.tree.insert(child, "end", iid=child + ":placeholder", text="", values=("",))
+        for user in users:
+            uid = user.get("userid") or user.get("id")
+            if not uid:
+                continue
+            child = f"user:{uid}"
+            if child in self.items:
+                continue
+            self.items[child] = ps.Recipient(
+                uid, "user", user.get("name") or uid,
+                account=user.get("account") or user.get("username") or "")
+            self.tree.insert(iid, "end", iid=child, text=self.items[child].name, values=("用户",))
+
+    def _add(self) -> None:
+        for iid in self.tree.selection():
+            recipient = self.items.get(iid)
+            if not recipient:
+                continue
+            key = (recipient.accessortype, recipient.accessorid)
+            if any((item.accessortype, item.accessorid) == key for item in self.parent.recipients):
+                continue
+            self.parent.recipients.append(recipient)
+        self.parent._refresh_recipients()
+        self.win.destroy()
+
+    def _error(self, exc) -> None:
+        self.parent._set_status(str(exc))
+
+
 class ShareDialog:
     def __init__(self, root: tk.Tk, initial_path: str = "", source: str = "cli"):
         self.root = root
@@ -191,6 +285,8 @@ class ShareDialog:
         self.search_entry.pack(side="left", fill="x", expand=True, padx=6)
         self.search_btn = ttk.Button(search_row, text="搜索", command=self._search)
         self.search_btn.pack(side="left")
+        self.dept_btn = ttk.Button(search_row, text="部门树…", command=self._open_departments)
+        self.dept_btn.pack(side="left", padx=(6, 0))
         self.search_entry.bind("<Return>", lambda _e: self._search())
 
         self.search_tree = ttk.Treeview(
@@ -423,6 +519,12 @@ class ShareDialog:
 
     # ---------- search / recipients ----------
 
+    def _open_departments(self) -> None:
+        if not self.api:
+            self._set_status("正在连接 AnyShare…")
+            return
+        DepartmentPicker(self)
+
     def _search(self) -> None:
         keyword = self.search_var.get().strip()
         if not keyword or not self.api:
@@ -652,8 +754,8 @@ class ShareDialog:
     def _enable_controls(self, enabled: bool) -> None:
         state = "normal" if enabled else "disabled"
         for widget in (self.path_entry, self.file_btn, self.dir_btn,
-                       self.search_entry, self.search_btn, self.add_btn,
-                       self.remove_btn, self.create_btn):
+                       self.search_entry, self.search_btn, self.dept_btn,
+                       self.add_btn, self.remove_btn, self.create_btn):
             try:
                 widget.configure(state=state)
             except Exception:
