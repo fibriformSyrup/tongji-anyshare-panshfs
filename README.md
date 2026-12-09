@@ -54,7 +54,14 @@ Autostart: add a shortcut to `pythonw.exe panshfs_tray.py` in `shell:startup`.
 
 ## Share links
 
+`pansh_share.py` accepts cloud paths, `P:\...` paths, files and folders:
+
 ```bash
-python pansh_share.py "some/file.zip" --days 7
+python pansh_share.py "P:\some\file.zip" --days 7
+python pansh_share.py "小红帽" --password 1234
 python pansh_share.py --delete <link_id>
 ```
+
+Anonymous link creation can be throttled or approval-gated by the campus. If a
+new link returns `record not exist` from `/api/shared-link/v1/links/<id>`, wait a
+minute and retry; the web UI is the fallback.

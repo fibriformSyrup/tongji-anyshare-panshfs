@@ -34,10 +34,15 @@ class PanshAPI:
         self._home = ""
         self._reload_auth()
         self._home = self._whoami_home()
+        self._reload_auth()  # whoami may have refreshed the token
 
     @property
     def home(self) -> str:
         return self._home
+
+    @property
+    def token(self) -> str:
+        return self._token
 
     # ---------- auth ----------
 

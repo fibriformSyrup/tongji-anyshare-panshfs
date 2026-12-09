@@ -92,7 +92,7 @@ def share_link(icon=None, item=None) -> None:
 
     root = tk.Tk()
     root.withdraw()
-    path = simpledialog.askstring("分享链接", "云端路径（相对云盘根目录）：", parent=root)
+    path = simpledialog.askstring("分享链接", "云端路径或 P:\\...（文件/文件夹）：", parent=root)
     if not path:
         root.destroy()
         return
