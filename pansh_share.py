@@ -7,7 +7,6 @@ Supports anonymous links ("共享给任意用户") and realname grants
 import argparse
 import datetime as dt
 import json
-import os
 import sys
 import time
 from dataclasses import dataclass, field
@@ -17,8 +16,8 @@ from urllib.parse import quote
 import httpx
 
 from pansh_api import BASE, PanshAPI
+from pansh_paths import MOUNT
 
-MOUNT = os.environ.get("PANSHFS_MOUNT", "P:")
 PERMANENT_EXPIRES = "1970-01-01T00:00:00Z"
 PERM_BITS = {
     "display": 1,

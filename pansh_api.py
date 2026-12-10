@@ -1,20 +1,19 @@
-"""Minimal AnyShare (Tongji) API client used by panshfs.
+"""Minimal AnyShare (Tongji) API client used by PanshFS.
 
-Auth is taken from the Pansh CLI profile so login/refresh stays in one place.
+Authentication is handled in-process by pansh_auth; no Pansh CLI is spawned.
 """
 import json
 import os
 import re
-import subprocess
-import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import httpx
 
+import pansh_auth
+from pansh_auth import AuthRequiredError
+
 BASE = "https://yunpan.tongji.edu.cn"
-PROFILE = os.environ.get("PANSH_PROFILE", "tongji")
-AUTH = os.path.expandvars(rf"%LOCALAPPDATA%\pansh\pansh\profiles\{PROFILE}\auth.json")
 
 # The server rejects a single osbeginupload above 5 GiB; use multipart beyond.
 SINGLE_LIMIT = 5 * 1024**3
@@ -25,22 +24,13 @@ class ApiError(Exception):
     pass
 
 
-def _cli_env() -> dict[str, str]:
-    env = os.environ.copy()
-    env["PYTHONIOENCODING"] = "utf-8"
-    return env
-
-
 class PanshAPI:
     def __init__(self, logger=None):
         self.log = logger or (lambda *args, **kwargs: None)
         self._http = httpx.Client(timeout=60)
         self._lock = threading.RLock()
-        self._token = ""
-        self._home = ""
-        self._reload_auth()
-        self._home = self._whoami_home()
-        self._reload_auth()  # whoami may have refreshed the token
+        self._token = pansh_auth.token()
+        self._home = self._fetch_home()
 
     @property
     def home(self) -> str:
@@ -52,30 +42,38 @@ class PanshAPI:
 
     # ---------- auth ----------
 
-    def _reload_auth(self) -> None:
-        with open(AUTH, encoding="utf-8") as fh:
-            self._token = json.load(fh)["cached_token"]["token"]
-
     def _refresh_auth(self) -> None:
         with self._lock:
-            self.log("refreshing token via pansh cli")
-            subprocess.run(
-                [sys.executable, "-m", "pansh", "--profile", PROFILE, "--plain", "--no-color", "whoami"],
-                capture_output=True,
-                timeout=90,
-                env=_cli_env(),
-            )
-            self._reload_auth()
+            record = pansh_auth.refresh()
+            self._token = record.cached_token.token
 
-    def _whoami_home(self) -> str:
-        out = subprocess.check_output(
-            [sys.executable, "-m", "pansh", "--profile", PROFILE, "--plain", "--no-color", "whoami", "--json"],
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=_cli_env(),
-        )
-        return json.loads(out[out.index("{"):])["home"].strip("/")
+    def _fetch_home(self) -> str:
+        try:
+            resp = self.request(
+                "GET",
+                "/api/efast/v1/entry-doc-lib",
+                params={"type": "user_doc_lib", "sort": "doc_lib_name", "direction": "asc"},
+                timeout=20,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                items = data if isinstance(data, list) else (
+                    data.get("doclibs") or data.get("entries") or [])
+                for item in items:
+                    name = item.get("name") or item.get("doc_lib_name")
+                    if name:
+                        return name.strip("/")
+        except AuthRequiredError:
+            raise
+        except Exception:
+            pass
+        resp = self.request("POST", "/api/eacp/v1/user/get", json={}, timeout=20)
+        if resp.status_code == 200:
+            data = resp.json() or {}
+            name = data.get("name") or data.get("username")
+            if name:
+                return name.strip("/")
+        raise ApiError("无法获取云盘 home")
 
     # ---------- raw http ----------
 
@@ -91,7 +89,7 @@ class PanshAPI:
                 self._refresh_auth()
                 continue
             return resp
-        raise ApiError("unauthorized")
+        raise AuthRequiredError("AnyShare 登录已失效，请重新登录")
 
     def api(self, path: str, body: dict) -> dict:
         resp = self._post_raw(path, body)

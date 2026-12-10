@@ -10,7 +10,7 @@ import datetime as dt
 import logging
 import os
 import queue
-import sys
+import subprocess
 import threading
 import time
 import tkinter as tk
@@ -19,16 +19,10 @@ from tkinter import filedialog, messagebox, ttk
 
 import httpx
 
-ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT))
-
-import pansh_share as ps  # noqa: E402
-from pansh_api import PanshAPI  # noqa: E402
-
-LOG = Path(os.path.expandvars(r"%LOCALAPPDATA%\panshfs\share.log"))
-LOG.parent.mkdir(parents=True, exist_ok=True)
-logging.basicConfig(filename=str(LOG), level=logging.INFO,
-                    format="%(asctime)s %(levelname)s %(message)s")
+import pansh_auth
+import pansh_paths
+import pansh_share as ps
+from pansh_api import AuthRequiredError, PanshAPI
 
 PERM_TIERS = {
     "仅在线预览": dict(preview=True, download=False, upload=False, delete=False),
@@ -224,7 +218,7 @@ class ShareDialog:
         root.geometry("760x820")
         root.minsize(720, 780)
         try:
-            root.iconbitmap(str(ROOT / "panshfs.ico"))
+            root.iconbitmap(str(pansh_paths.resource_path("panshfs.ico")))
         except Exception:
             pass
 
@@ -443,6 +437,8 @@ class ShareDialog:
         return api, anon, real, caps, user
 
     def _on_init_ok(self, result) -> None:
+        self._busy = False
+        self.progress.stop()
         self.api, anon, real, caps, user = result
         self.anon_policy = ps.normalize_policy(anon, kind="anonymous")
         self.real_policy = ps.normalize_policy(real, kind="realname")
@@ -476,9 +472,36 @@ class ShareDialog:
             self._resolve_path_async()
 
     def _on_init_error(self, exc) -> None:
+        self._busy = False
+        self.progress.stop()
+        if isinstance(exc, AuthRequiredError):
+            self._set_status("需要登录 AnyShare")
+            if messagebox.askyesno("PanshFS", "需要登录同济 AnyShare，是否现在登录？"):
+                self._busy = True
+                self._enable_controls(False)
+                self.progress.start(12)
+                self._submit(self._login_work, lambda _result: self._submit_init(), self._on_error)
+            else:
+                self.create_btn.configure(state="disabled")
+            return
         logging.error("init failed: %r", exc)
-        self._set_status("无法连接 AnyShare，请检查登录（python -m pansh --profile tongji login）")
+        self._set_status(f"无法连接 AnyShare：{exc}")
         self.create_btn.configure(state="disabled")
+
+    def _login_work(self):
+        pansh_paths.ensure_dirs()
+        with open(pansh_paths.LOG_DIR / "login-console.log", "ab") as out:
+            proc = subprocess.Popen(
+                pansh_paths.launch_args("--login"),
+                cwd=str(pansh_paths.DATA_DIR),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                stdout=out,
+                stderr=out,
+            )
+        proc.wait()
+        if not pansh_auth.is_valid():
+            raise AuthRequiredError("未完成登录")
+        return True
 
     # ---------- path ----------
 
@@ -732,7 +755,9 @@ class ShareDialog:
         self._busy = False
         self.progress.stop()
         self._enable_controls(True)
-        if isinstance(exc, ps.ShareError):
+        if isinstance(exc, AuthRequiredError):
+            message = "登录已失效，请重新登录"
+        elif isinstance(exc, ps.ShareError):
             message = str(exc)
         elif isinstance(exc, FileNotFoundError):
             message = "路径不存在或无权限"
@@ -807,6 +832,14 @@ def main(argv=None) -> None:
             ctypes.windll.user32.SetProcessDPIAware()
         except Exception:
             pass
+
+    pansh_paths.ensure_dirs()
+    logging.basicConfig(
+        filename=str(pansh_paths.LOG_DIR / "share.log"),
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        force=True,
+    )
 
     root = tk.Tk()
 

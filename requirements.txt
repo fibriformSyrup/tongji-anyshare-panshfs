@@ -1,5 +1,8 @@
-httpx>=0.27
+httpx==0.28.1
 winfspy==0.8.4
-pystray>=0.19
+pystray==0.19.5
 pillow>=10
-pansh>=3.2
+pansh==3.2.0
+rsa==4.9.1
+pyasn1
+cffi

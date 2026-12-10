@@ -28,12 +28,21 @@ from winfspy import (
 from winfspy.plumbing.security_descriptor import SecurityDescriptor
 from winfspy.plumbing.win32_filetime import filetime_now
 
-from pansh_api import PanshAPI
+from pansh_api import AuthRequiredError, PanshAPI
+from pansh_paths import (
+    CACHE_DIR,
+    LOG_DIR,
+    MOUNT,
+    TMP_DIR,
+    close_stop_event,
+    create_stop_event,
+    ensure_dirs,
+    wait_stop,
+)
 
-CACHE = Path(os.path.expandvars(r"%LOCALAPPDATA%\panshfs\cache"))
-TMP = Path(os.path.expandvars(r"%LOCALAPPDATA%\panshfs\tmp"))
-LOGFILE = Path(os.path.expandvars(r"%LOCALAPPDATA%\panshfs\panshfs.log"))
-MOUNTPOINT = os.environ.get("PANSHFS_MOUNT", "P:")
+CACHE = CACHE_DIR
+TMP = TMP_DIR
+MOUNTPOINT = MOUNT
 RANGE_THRESHOLD = 64 * 1024 * 1024  # above this, serve reads with HTTP Range
 DEFAULT_SD = SecurityDescriptor.from_string("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)")
 EPOCH_1601 = 11644473600
@@ -92,12 +101,6 @@ class PanshFS(BaseFileSystemOperations):
         super().__init__()
         CACHE.mkdir(parents=True, exist_ok=True)
         TMP.mkdir(parents=True, exist_ok=True)
-        LOGFILE.parent.mkdir(parents=True, exist_ok=True)
-        logging.basicConfig(
-            filename=str(LOGFILE),
-            level=logging.INFO,
-            format="%(asctime)s %(levelname)s %(message)s",
-        )
         self.api = PanshAPI(logger=logging.info)
         self._home = self.api.home
         self._lock = threading.RLock()
@@ -481,36 +484,57 @@ class PanshFS(BaseFileSystemOperations):
         return None
 
 
-def main() -> None:
-    ops = PanshFS()
-    fs = FileSystem(
-        MOUNTPOINT,
-        ops,
-        read_only_volume=0,
-        sector_size=512,
-        sectors_per_allocation_unit=1,
-        volume_creation_time=filetime_now(),
-        volume_serial_number=0,
-        file_info_timeout=1000,
-        case_sensitive_search=1,
-        case_preserved_names=1,
-        unicode_on_disk=1,
-        persistent_acls=1,
-        um_file_context_is_user_context2=1,
-        file_system_name="AnyShare (Pansh)",
-        reject_irp_prior_to_transact0=0,
+def main() -> int:
+    ensure_dirs()
+    logging.basicConfig(
+        filename=str(LOG_DIR / "fs.log"),
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        force=True,
     )
-    fs.start()
-    logging.info("mounted %s (read/write)", MOUNTPOINT)
     try:
-        while True:
-            time.sleep(1)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        fs.stop()
-        logging.info("unmounted")
+        ops = PanshFS()
+        fs = FileSystem(
+            MOUNTPOINT,
+            ops,
+            read_only_volume=0,
+            sector_size=512,
+            sectors_per_allocation_unit=1,
+            volume_creation_time=filetime_now(),
+            volume_serial_number=0,
+            file_info_timeout=1000,
+            case_sensitive_search=1,
+            case_preserved_names=1,
+            unicode_on_disk=1,
+            persistent_acls=1,
+            um_file_context_is_user_context2=1,
+            file_system_name="AnyShare (Pansh)",
+            reject_irp_prior_to_transact0=0,
+        )
+        fs.start()
+        logging.info("mounted %s (read/write)", MOUNTPOINT)
+        stop_handle = create_stop_event()
+        try:
+            if stop_handle:
+                while not wait_stop(stop_handle, 1000):
+                    pass
+            else:
+                while True:
+                    time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            close_stop_event(stop_handle)
+            fs.stop()
+            logging.info("unmounted")
+        return 0
+    except AuthRequiredError:
+        logging.error("authentication required; open the login dialog")
+        return 2
+    except Exception:
+        logging.exception("filesystem failed to start")
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

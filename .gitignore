@@ -1,6 +1,10 @@
 __pycache__/
 *.pyc
 .venv/
+.venv-build/
+build/
+dist/
+vendor/
 *.log
 cache/
 tmp/

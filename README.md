@@ -63,22 +63,33 @@ Tongji AnyShare (yunpan.tongji.edu.cn)
 - Explorer context menu on `P:\` files and folders (classic "Show more options").
 - Links are verified before being returned; `202` approval is reported.
 
-## Requirements
+## Download
+
+Grab an installer from [Releases](https://github.com/fibriformSyrup/tongji-anyshare-panshfs/releases/latest):
+
+- **`PanshFS-Setup-Online.exe`** — downloads WinFsp during setup.
+- **`PanshFS-Setup-Offline.exe`** — includes WinFsp 2.2.26323 (no network needed).
+
+Supported: **Windows 10 22H2+ / Windows 11, x64**. ARM64 and x86 are not
+supported (winfspy has no ARM64 wheel). The installer installs per-user; only
+WinFsp needs one UAC prompt. After install, sign in with your Tongji account and
+`P:` appears; the tray and the Explorer menu are ready.
+
+On Windows 11 the share verb lives under **Show more options**.
+
+## From source (developers)
+
+### Requirements
 
 - Windows 10/11 x64
 - [WinFsp](https://winfsp.dev/) 2.2+ (driver; GPLv3 with FLOSS exception)
 - Python 3.11
-- Pansh CLI logged in:
+
+### Install
 
 ```bash
-python -m pansh --profile tongji login
-```
-
-## Install
-
-```bash
-pip install -r requirements.txt
-python make_icon.py
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
 ```
 
 Optional Explorer verb:
@@ -89,14 +100,17 @@ powershell -ExecutionPolicy Bypass -File install-share-menu.ps1
 
 Remove it with `uninstall-share-menu.ps1`.
 
-## Run
+### Run
 
 ```bash
-python panshfs.py          # foreground
-pythonw panshfs_tray.py    # tray
+.venv\Scripts\python panshfs_main.py --tray    # tray + auto-mount
+.venv\Scripts\python panshfs_main.py --fs      # foreground filesystem
+.venv\Scripts\python panshfs_main.py --share "P:\file.zip"
+.venv\Scripts\python panshfs_main.py --login
 ```
 
-Autostart: `create-startup.ps1` adds a Startup shortcut for the tray.
+The first run opens a GUI login for your Tongji account; no Pansh CLI login is
+required. An existing Pansh profile is imported automatically.
 
 ## Share
 
@@ -114,10 +128,10 @@ python pansh_share.py --delete <link_id>
 ## Troubleshooting
 
 - **WinFsp not found**: install WinFsp 2.2+ and reboot if needed.
-- **401 / login errors**: run `python -m pansh --profile tongji login` again.
+- **401 / login errors**: tray -> **登录…**, or run `python panshfs_main.py --login`.
 - **Context menu missing**: it lives under **Show more options** on Windows 11.
-  If it is absent, re-run the installer with `-NoScope` (the dialog still rejects
-  non-P: paths).
+  Re-run the installer; the verb is HKCU and only applies to `P:`. The dialog
+  still rejects non-`P:` paths.
 - **Share returns "not active"**: campus throttling or approval; wait a minute or
   check the web UI. A `202` means approval was submitted.
 - **Large file write is slow**: the upload API replaces the whole file; the first
@@ -126,13 +140,18 @@ python pansh_share.py --delete <link_id>
 ## Development
 
 ```
+pansh_paths.py      data/log paths, mount point, stop event
+pansh_auth.py       in-process Tongji login/refresh (app-owned credentials)
 pansh_api.py        Pansh API client + auth refresh
 pansh_share.py      share-link API layer + CLI
 panshfs.py          WinFsp filesystem (P:)
 panshfs_tray.py     system tray
+login_dialog.py     first-run GUI login
 share_dialog.py     standalone share dialog
-make_icon.py        icon generator
-install-share-menu.ps1 / uninstall-share-menu.ps1
+panshfs_main.py     single entrypoint (--fs/--tray/--share/--login/--stop)
+PanshFS.spec        PyInstaller onedir spec
+installer.iss       Inno Setup installer (online/offline)
+build.ps1           build the frozen app and both installers
 ```
 
 ## Branding
@@ -144,10 +163,13 @@ Banner: [docs/banner.png](docs/banner.png). Prompts:
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). Third-party notices, including the WinFsp FLOSS
+exception attribution and pystray LGPL compliance, are in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
-Dependencies: WinFsp (GPLv3, installed separately), winfspy (BSD), Pansh (MIT),
-pystray (LGPLv3, runtime), httpx (BSD-3-Clause), Pillow (HPND).
+Dependencies: WinFsp (GPLv3 + FLOSS exception; installed by setup, bundled
+unmodified in the offline package), winfspy (BSD), Pansh (MIT), pystray (LGPLv3),
+httpx (BSD-3-Clause), Pillow (HPND).
 
 ## Disclaimer
 

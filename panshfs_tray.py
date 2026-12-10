@@ -1,27 +1,23 @@
-"""System tray for panshfs: mount/unmount P:, open the web UI, share links."""
+"""System tray for PanshFS: mount/unmount P:, login, share, logs."""
 import ctypes
 import logging
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
-from pathlib import Path
 
 import pystray
 from PIL import Image, ImageDraw, ImageFont
 
-ROOT = Path(__file__).resolve().parent
-os.environ.setdefault("PYTHONIOENCODING", "utf-8")
-FS_SCRIPT = ROOT / "panshfs.py"
-SHARE_SCRIPT = ROOT / "share_dialog.py"
-MOUNT = os.environ.get("PANSHFS_MOUNT", "P:")
-CACHE = Path(os.path.expandvars(r"%LOCALAPPDATA%\panshfs\cache"))
-TMP = Path(os.path.expandvars(r"%LOCALAPPDATA%\panshfs\tmp"))
-LOG = Path(os.path.expandvars(r"%LOCALAPPDATA%\panshfs\tray.log"))
+import pansh_auth
+import pansh_paths
+from pansh_paths import CACHE_DIR, DATA_DIR, LOG_DIR, MOUNT, TMP_DIR
 
-logging.basicConfig(filename=str(LOG), level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+LOG = logging.getLogger("tray")
 _proc: subprocess.Popen | None = None
 
 
@@ -29,47 +25,85 @@ def mounted() -> bool:
     return os.path.exists(MOUNT + "\\")
 
 
-def pythonw() -> str:
-    candidate = Path(sys.executable).with_name("pythonw.exe")
-    return str(candidate if candidate.exists() else Path(sys.executable))
+def _flags() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def start_fs(icon=None, item=None) -> None:
+def _start_fs_process(icon=None) -> None:
     global _proc
     if mounted():
         return
     if _proc and _proc.poll() is None:
         return
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    LOG.parent.mkdir(parents=True, exist_ok=True)
-    console = LOG.parent / "fs-console.log"
-    with open(console, "ab") as out:
-        _proc = subprocess.Popen(
-            [pythonw(), str(FS_SCRIPT)],
-            cwd=str(ROOT),
-            creationflags=flags,
-            stdout=out,
-            stderr=out,
-        )
-    for _ in range(60):
+    try:
+        with open(LOG_DIR / "fs-console.log", "ab") as out:
+            _proc = subprocess.Popen(
+                pansh_paths.launch_args("--fs"),
+                cwd=str(DATA_DIR),
+                creationflags=_flags(),
+                stdout=out,
+                stderr=out,
+            )
+    except Exception as exc:  # noqa: BLE001
+        LOG.exception("fs launch failed")
+        if icon:
+            icon.notify(f"无法启动文件系统：{exc}", "PanshFS")
+        return
+
+    for _ in range(120):
         if mounted():
             break
+        if _proc.poll() is not None:
+            break
         time.sleep(0.25)
-    logging.info("mount requested, mounted=%s", mounted())
+    LOG.info("mount requested, mounted=%s", mounted())
     if icon:
-        icon.notify("P: 已挂载" if mounted() else "挂载失败，见 panshfs.log", "PanshFS")
+        icon.notify(
+            "P: 已挂载" if mounted() else "挂载失败，查看“打开日志”",
+            "PanshFS",
+        )
+
+
+def _login_then_start(icon=None) -> None:
+    try:
+        pansh_auth.token()
+    except Exception:
+        try:
+            with open(LOG_DIR / "login-console.log", "ab") as out:
+                proc = subprocess.Popen(
+                    pansh_paths.launch_args("--login"),
+                    cwd=str(DATA_DIR),
+                    creationflags=_flags(),
+                    stdout=out,
+                    stderr=out,
+                )
+            proc.wait()
+        except Exception:
+            LOG.exception("login launch failed")
+        try:
+            pansh_auth.token()
+        except Exception:
+            LOG.info("login not completed")
+            if icon:
+                icon.notify("未登录，P: 未挂载", "PanshFS")
+            return
+    _start_fs_process(icon)
+
+
+def start_fs(icon=None, item=None) -> None:
+    threading.Thread(target=_login_then_start, args=(icon,), daemon=True).start()
 
 
 def stop_fs(icon=None, item=None) -> None:
     global _proc
+    pansh_paths.request_stop()
     if _proc and _proc.poll() is None:
-        _proc.terminate()
         try:
             _proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             _proc.kill()
     _proc = None
-    logging.info("unmounted")
+    LOG.info("unmounted")
     if icon:
         icon.notify("P: 已卸载", "PanshFS")
 
@@ -83,46 +117,66 @@ def open_web(icon=None, item=None) -> None:
     webbrowser.open("https://yunpan.tongji.edu.cn")
 
 
-def clear_cache(icon=None, item=None) -> None:
-    for directory in (CACHE, TMP):
-        if directory.exists():
-            shutil.rmtree(directory, ignore_errors=True)
-        directory.mkdir(parents=True, exist_ok=True)
-    logging.info("cache cleared")
-    if icon:
-        icon.notify("缓存已清空", "PanshFS")
+def open_logs(icon=None, item=None) -> None:
+    pansh_paths.ensure_dirs()
+    os.startfile(str(LOG_DIR))
 
 
 def share_link(icon=None, item=None) -> None:
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         subprocess.Popen(
-            [pythonw(), str(SHARE_SCRIPT), "--source", "tray"],
-            cwd=str(ROOT),
-            creationflags=flags,
+            pansh_paths.launch_args("--share", "--source", "tray"),
+            cwd=str(DATA_DIR),
+            creationflags=_flags(),
         )
     except Exception as exc:  # noqa: BLE001
-        logging.exception("share dialog launch failed")
+        LOG.exception("share dialog launch failed")
         if icon:
             icon.notify(f"无法打开分享窗口：{exc}", "PanshFS")
 
 
+def login(icon=None, item=None) -> None:
+    threading.Thread(target=_login_then_start, args=(icon,), daemon=True).start()
+
+
+def logout(icon=None, item=None) -> None:
+    stop_fs()
+    pansh_auth.logout()
+    if icon:
+        icon.notify("已退出登录", "PanshFS")
+
+
+def clear_cache(icon=None, item=None) -> None:
+    for directory in (CACHE_DIR, TMP_DIR):
+        if directory.exists():
+            shutil.rmtree(directory, ignore_errors=True)
+        directory.mkdir(parents=True, exist_ok=True)
+    LOG.info("cache cleared")
+    if icon:
+        icon.notify("缓存已清空", "PanshFS")
+
+
 def make_icon() -> Image.Image:
-    image = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle((4, 4, 60, 60), radius=12, fill=(30, 110, 220, 255))
     try:
-        font = ImageFont.truetype("arialbd.ttf", 38)
-    except OSError:
-        font = ImageFont.load_default()
-    draw.text((21, 10), "P", fill=(255, 255, 255, 255), font=font)
-    return image
+        return Image.open(pansh_paths.resource_path("panshfs.ico")).convert("RGBA")
+    except Exception:
+        image = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        draw.rounded_rectangle((4, 4, 60, 60), radius=12, fill=(30, 110, 220, 255))
+        try:
+            font = ImageFont.truetype("arialbd.ttf", 38)
+        except OSError:
+            font = ImageFont.load_default()
+        draw.text((21, 10), "P", fill=(255, 255, 255, 255), font=font)
+        return image
 
 
 def main() -> None:
     mutex = ctypes.windll.kernel32.CreateMutexW(None, False, ctypes.c_wchar_p("PanshFS_Tray"))
     if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         return
+    pansh_paths.ensure_dirs()
+    pansh_paths.configure_logging("tray")
     start_fs()
     menu = pystray.Menu(
         pystray.MenuItem("挂载 P:", start_fs, enabled=lambda item: not mounted()),
@@ -130,6 +184,9 @@ def main() -> None:
         pystray.MenuItem("打开 P:", open_drive),
         pystray.MenuItem("打开网页版", open_web),
         pystray.MenuItem("分享…", share_link),
+        pystray.MenuItem("登录…", login),
+        pystray.MenuItem("退出登录", logout),
+        pystray.MenuItem("打开日志", open_logs),
         pystray.MenuItem("清空缓存", clear_cache),
         pystray.MenuItem("退出", lambda icon, item: (stop_fs(), icon.stop())),
     )
