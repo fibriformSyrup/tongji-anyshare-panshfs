@@ -70,6 +70,9 @@ Grab an installer from [Releases](https://github.com/fibriformSyrup/tongji-anysh
 - **`PanshFS-Setup-Online.exe`** — downloads WinFsp during setup.
 - **`PanshFS-Setup-Offline.exe`** — includes WinFsp 2.2.26323 (no network needed).
 
+If GitHub is unreachable (common on some campus networks), use the offline
+installer; the online one fetches WinFsp from the WinFsp GitHub release.
+
 Supported: **Windows 10 22H2+ / Windows 11, x64**. ARM64 and x86 are not
 supported (winfspy has no ARM64 wheel). The installer installs per-user; only
 WinFsp needs one UAC prompt. After install, sign in with your Tongji account and

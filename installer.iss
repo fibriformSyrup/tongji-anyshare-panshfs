@@ -13,7 +13,7 @@
 #endif
 
 #define AppVersion "0.1.0"
-#define WinFspUrl "https://winfsp.dev/rel/winfsp-2.2.26323.msi"
+#define WinFspUrl "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi"
 #define WinFspSha "36CE01F9EEDBBE6842B7FB4BEDC79D7D4F71983E8ACEB6877B46A07B331C7E19"
 
 [Setup]
