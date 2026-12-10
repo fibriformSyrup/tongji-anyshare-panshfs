@@ -125,6 +125,22 @@ class PanshAPI:
             return last
         return last
 
+    # ---------- quota ----------
+
+    def quota(self) -> dict:
+        """Return the current user's quota: {"allocated": int, "used": int}."""
+        resp = self.request("GET", "/api/efast/v1/quota/user", timeout=20)
+        if resp.status_code == 200:
+            try:
+                data = resp.json() or {}
+                return {
+                    "allocated": int(data.get("allocated") or 0),
+                    "used": int(data.get("used") or 0),
+                }
+            except Exception:
+                return {}
+        return {}
+
     # ---------- metadata ----------
 
     def resolve(self, namepath: str) -> dict:

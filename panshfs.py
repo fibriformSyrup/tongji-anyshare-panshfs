@@ -266,7 +266,27 @@ class PanshFS(BaseFileSystemOperations):
     # ---------- winfsp operations ----------
 
     def get_volume_info(self) -> dict:
-        return {"total_size": 1 << 40, "free_size": 1 << 40, "volume_label": "AnyShare (Pansh)"}
+        now = time.time()
+        cached = getattr(self, "_quota_cache", None)
+        if not cached or now - cached[0] > 60:
+            try:
+                data = self.api.quota()
+            except Exception:
+                data = {}
+            cached = (now, data)
+            self._quota_cache = cached
+        data = cached[1]
+        total = int(data.get("allocated") or 0)
+        used = int(data.get("used") or 0)
+        if total > 0:
+            logging.info("get_volume_info: total=%s used=%s free=%s", total, used, max(total - used, 0))
+            return {
+                "total_size": total,
+                "free_size": max(total - used, 0),
+                "volume_label": "AnyShare (Pansh)",
+            }
+        logging.warning("get_volume_info: no quota data=%r", data)
+        return {"total_size": 0, "free_size": 0, "volume_label": "AnyShare (Pansh)"}
 
     def get_security_by_name(self, file_name):
         ctx = self._resolve(file_name)

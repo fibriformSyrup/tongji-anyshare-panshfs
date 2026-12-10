@@ -6,8 +6,16 @@ the frozen app never has to spawn the Pansh CLI.
 """
 import os
 import shutil
+import stat
 import time
 from pathlib import Path
+
+try:
+    import truststore
+
+    truststore.inject_into_ssl()
+except Exception:
+    pass
 
 from pansh.auth import get_access_token, rsa_encrypt
 from pansh.config import get_auth_file, load_profile_config, save_profile_config
@@ -26,13 +34,23 @@ class AuthRequiredError(RuntimeError):
     """Raised when there is no usable token and no refresh material."""
 
 
+def _clear_readonly(path: Path) -> None:
+    try:
+        if path.exists():
+            os.chmod(path, stat.S_IWRITE)
+    except OSError:
+        pass
+
+
 def _store() -> FileCredentialStore:
     AUTH_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _clear_readonly(AUTH_FILE)
     return FileCredentialStore(AUTH_FILE)
 
 
 def _ensure_profile() -> ProfileConfig:
     AUTH_DIR.mkdir(parents=True, exist_ok=True)
+    _clear_readonly(PROFILE_FILE)
     profile = load_profile_config(PROFILE, config_dir=AUTH_DIR)
     if profile.host != HOST or not profile.store_password or not profile.verify_tls:
         profile = ProfileConfig(host=HOST, store_password=True, verify_tls=True)

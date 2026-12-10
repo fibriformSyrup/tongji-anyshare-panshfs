@@ -6,3 +6,4 @@ pansh==3.2.0
 rsa==4.9.1
 pyasn1
 cffi
+truststore

@@ -73,6 +73,7 @@ Filename: "{app}\PanshFS.exe"; Parameters: "--tray"; Description: "启动 PanshF
 
 [UninstallRun]
 Filename: "{app}\PanshFS.exe"; Parameters: "--stop"; Flags: runhidden waituntilterminated; RunOnceId: "StopPanshFS"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM PanshFS.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillPanshFS"
 
 [Code]
 function WinFspVersionOk: Boolean;

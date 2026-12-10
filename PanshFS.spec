@@ -10,6 +10,7 @@ hiddenimports = pansh_hidden + wf_hidden + [
     "_cffi_backend",
     "winfspy.plumbing._bindings",
     "pystray._win32",
+    "truststore",
 ]
 
 a = Analysis(
