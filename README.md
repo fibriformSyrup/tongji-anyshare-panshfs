@@ -16,6 +16,8 @@
   <img alt="Python 3.11" src="https://img.shields.io/badge/python-3.11-0b3d91">
 </p>
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 ## Why
 
 The official AnyShare client mounts a drive but also installs a global DLP hook
