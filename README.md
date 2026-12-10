@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo.png" width="96" alt="PanshFS logo">
+  <img src="docs/banner.png" alt="PanshFS banner">
 </p>
 
 <h1 align="center">PanshFS</h1>
@@ -137,9 +137,10 @@ install-share-menu.ps1 / uninstall-share-menu.ps1
 
 ## Branding
 
-Logo and banner prompts live in
-[docs/branding-prompts.md](docs/branding-prompts.md). Drop the generated files at
-`docs/logo.png` and `docs/banner.png`.
+Logo: [docs/logo.svg](docs/logo.svg) / [docs/logo.png](docs/logo.png).
+Banner: [docs/banner.png](docs/banner.png). Prompts:
+[docs/branding-prompts.md](docs/branding-prompts.md). The app icon
+`panshfs.ico` is generated from the same mark.
 
 ## License
 
